@@ -63,7 +63,23 @@ This project documents and provides the low-level systems engineering tools used
 
 ## 🛠️ Passo a Passo Completo (`pt-BR`)
 
-> **Pré-requisito:** Este guia assume que o proprietário já possui acesso root/shell no próprio aparelho (nenhum exploit ou ferramenta de quebra de proteção é distribuído neste repositório).
+> **Pré-requisito:** Este guia assume que o proprietário já possui acesso root/shell no próprio aparelho (nenhum código de exploit é distribuído neste repositório).
+
+### Passo 0 — Como foi obtido o Acesso Total e Preparado o Ambiente (Resumo da Sessão de Engenharia)
+Antes de aplicar qualquer otimização de kernel ou energia, o ambiente foi preparado em 4 etapas rigorosas de engenharia:
+1. **Backup B1 (USB) + Snapshot Pré-Modificação:** Cópia integral de `211/211` arquivos (`77` diretórios, `304,46 MiB`) da partição USB do Kindle com verificação `SHA-256` e cabeçalho FAT32 preservado.
+2. **Habilitação de Acesso Root (`uid=0`) no Firmware `5.18.1.1.1`:** Utilizando ferramentas públicas da comunidade de *modding* do Kindle compatíveis com a linha `5.18.x` (consulte a documentação oficial da comunidade no [Kindle Modding Wiki](https://kindlemodding.org/)), foi obtido acesso `uid=0` no aparelho, seguida imediatamente pela limpeza de arquivos temporários de espaço (`fill_disk`) e criação do bloqueio anti-OTA (`/mnt/us/update.bin.tmp.partial`) para impedir que atualizações automáticas da Amazon sobrescrevessem o ambiente.
+3. **Backup B2 (Dump Bruto das 11 Partições Internas eMMC):** Com acesso root ativo, todas as `11/11` partições internas (`/dev/mmcblk1boot0`, `boot1` e `mmcblk1p1` até `p9`, totalizando `1,12 GB`) foram copiadas integralmente para o PC com verificação `SHA-256` individual de cada partição, garantindo restauração integral em caso de falha.
+4. **Controle a Distância Inerte Sob Demanda (`kindle-remoted` / `KRPC v1`):** Para administrar o aparelho com segurança sem deixar SSH/daemons abertos drenando bateria:
+   * Foi compilado um micro-daemon estático em Rust ARMv7 (`-C target-cpu=cortex-a9`) instalado em `/var/local/kindle-controle/bin/kindle-remoted`.
+   * O daemon permanece **100% desligado** (`0% CPU / 0 B RAM`) no uso normal e só é iniciado quando o usuário toca em `lancar_controle_distancia.sh` na Biblioteca.
+   * Toda comunicação usa o protocolo binário `KRPC v1` sobre TCP com autenticação mútua por chave de pareamento de 32 bytes (`HMAC-SHA256`, jamais versionada ou compartilhada).
+   * Ao término de cada manutenção, o comando RPC `StopDaemon` encerra o processo imediatamente e a porta é verificada como fechada.
+5. **Descobertas Forenses de Hardware desta Etapa:**
+   * Bloco eMMC interno real é `/dev/mmcblk1` (não `mmcblk0`);
+   * `/dev/zram0` (`128 MB`) já vem ativo nativamente no firmware `5.18.1.1.1`;
+   * O diretório `ondemand` fica em `/sys/devices/system/cpu/cpufreq/ondemand/` (global);
+   * Apenas 2 OPPs existem no DTB de fábrica (`396 MHz` e `996 MHz`), exigindo autodetecção de `cpuinfo_min_freq` nos daemons em Rust.
 
 ### Passo 1 — Backups Integrais Verificados por `SHA-256` (Obrigatório)
 Antes de qualquer alteração:
@@ -145,6 +161,12 @@ sh medir_deepsleep_8h.sh finalizar  # mede % Deep Sleep, mA reais e saúde quím
 4. **RGB-heavy PDFs & software division (`__aeabi_uidiv`):** Converting thousands of RGB images on a single Cortex-A9 core and calling software division per pixel severely bottlenecks page turns.
 
 ### Implementation Steps (`en-US`)
+0. **Full Access & Environment Setup (Engineering Session Summary):**
+   * **B1 Backup (USB):** Full `SHA-256` verified copy of `211/211` files (`304.46 MiB`) + FAT32 header before any changes.
+   * **Root Access (`uid=0`) on FW `5.18.1.1.1`:** Enabled by the device owner using public community Kindle modding tools for `5.18.x` (see [Kindle Modding Wiki](https://kindlemodding.org/) — no exploit code is hosted here), followed immediately by cleanup of temporary disk-fill artifacts and creation of the anti-OTA blocker (`/mnt/us/update.bin.tmp.partial`).
+   * **B2 Backup (Raw Internal eMMC):** Full raw dump of all `11/11` internal eMMC partitions (`/dev/mmcblk1boot0/1`, `p1`..`p9`, `1.12 GB`) with `11/11` `SHA-256` checksums verified.
+   * **On-Demand Inert Remote Control (`kindle-remoted` / `KRPC v1`):** Static ARMv7 Rust admin daemon (`0% CPU / 0 B RAM` when off), launched only on demand via a Library scriptlet, authenticated with a local 32-byte `HMAC-SHA256` pairing key, and immediately terminated via `StopDaemon` after every session.
+   * **Key Hardware Findings:** Internal eMMC is `/dev/mmcblk1`; `128 MB` `/dev/zram0` is natively enabled on FW `5.18.1.1.1`; `ondemand` sysfs lives at `/sys/devices/system/cpu/cpufreq/ondemand/`; stock DTB exposes only `396 MHz` and `996 MHz`.
 1. **Full `SHA-256` Backups (Mandatory):** Back up the entire USB partition (B1) and raw eMMC partitions `mmcblk1boot0/1`, `p1`..`p9` (B2) with verified `SHA-256` manifests.
 2. **E-Ink PDF Optimization:** Run `scripts/otimizar_pdfs_eink.py` to convert embedded RGB images to native E-Ink Grayscale (`<= 1072×1448`) while preserving vector text, TOC, and page integrity.
 3. **Static Rust ARMv7 Compilation:** Cross-compile `rust/supervisor.rs`, `rust/kindle_kernels.rs` (256 B L1 LUT + fixed-point `/9` and `*0.4` with zero `__aeabi_uidiv`), and `rust/indexador_rapido.rs` (`84.78 ms` library scan) targeting `armv7-unknown-linux-musleabihf` with `-C target-cpu=cortex-a9`.
