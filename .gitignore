@@ -1,0 +1,7 @@
+﻿*.key
+*.bak
+*.log
+*.tmp
+target/
+__pycache__/
+
