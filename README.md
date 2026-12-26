@@ -4,6 +4,10 @@
 >
 > **Low-Level Systems Engineering (Rust ARMv7 + Kernel + Power + E-Ink) to squeeze maximum speed and battery life out of the Kindle Paperwhite 4 safely and reversibly.**
 
+> **📖 Guia Completo de Acesso Total (Manual Cirúrgico):** Para ver o passo a passo completo de como obter acesso total real (`uid=0`) ao Kindle (gates G0–G10, backups B1/B1b/B2, SpiderCat, solução `noexec` em `/var/local`, protocolo KRPC v1 e armadilhas reais), leia o documento **[Relatorio_Acesso_Total_Kindle.md](Relatorio_Acesso_Total_Kindle.md)**.
+>
+> **📖 Full Root Access Manual:** For the complete step-by-step surgical guide on obtaining full access (`uid=0`) to the Kindle (gates G0–G10, B1/B1b/B2 backups, SpiderCat, `/mnt/us` `noexec` workaround via `/var/local`, KRPC v1 protocol, and real pitfalls), read **[Relatorio_Acesso_Total_Kindle.md](Relatorio_Acesso_Total_Kindle.md)**.
+
 ---
 
 ## 📌 Resumo Executivo (`pt-BR`) | Executive Summary (`en-US`)
