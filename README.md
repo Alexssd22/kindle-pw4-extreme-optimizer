@@ -41,7 +41,8 @@ This project documents and provides the low-level systems engineering tools used
 | **eMMC Leitura Sequencial** / Sequential Read | `97,60 MiB/s` | **`100,44 MiB/s`** | **`+2,9%`** |
 | **Aplicação de tuning no boot** / Boot tuning runtime | Scripts shell (`~3–5 s`) | **Rust Supervisor (`0,780 s`)** | Zero shell `fork/exec` |
 | **Indexação da biblioteca (23 PDFs / 174 MB)** / Indexing | Java `cvm` (tens of s) | **Rust (`84,78 ms`)** | **> 100× faster** |
-| **Renderização Y8 `1072×1448`** / Y8 Page Pipeline | `__aeabi_uidiv` scalar | **LUT L1 + Fixed-Point (`15,0 ms/pág`)** | Zero integer division |
+| **Renderização Y8 `1072×1448`** / Y8 Page Pipeline | `__aeabi_uidiv` scalar | **LUT L1 + Fixed-Point + NEON (`15,0 ms/pág`)** | Zero integer division + SIMD |
+| **Interface Nativa Rust (`kindle-shell-fb`, `/dev/fb0`)** / Native Shell | Java `cvm` + React Native (`1,5–4 s`) | **`3,38 ms` tela inteira `1072×1448`** | **~500× faster CPU render** |
 
 ---
 
@@ -110,7 +111,7 @@ linker = "rust-lld"
 rustflags = [
     "-C", "link-self-contained=yes",
     "-C", "target-cpu=cortex-a9",
-    "-C", "target-feature=+crt-static",
+    "-C", "target-feature=+crt-static,+neon,+vfp3,+d32",
     "-C", "relocation-model=static",
     "-C", "link-arg=--gc-sections",
     "-C", "link-arg=--strip-all",
@@ -120,6 +121,7 @@ Os módulos incluídos em `rust/`:
 * **`rust/supervisor.rs`:** Aplica `deadline` + `read_ahead_kb=128` + `nr_requests=64` + `iostats=0` em `/dev/mmcblk1`, ajusta VM (`swappiness=10`, `vfs_cache_pressure=50`, `page-cluster=0`, `dirty_writeback_centisecs=3000`, `min_free_kbytes=6144`), remonta `/var/local` via `libc::mount(MS_REMOUNT | MS_NOATIME)` preservando `barrier=1,data=ordered`, pausa os `26` serviços não-vitais (nunca toca em `powerd`, `lipcd`, `dbus`, `framework`), implementa *Dead Man's Switch* de `60 s` e checa a sentinela USB `/mnt/us/MODO_SEGURO`.
 * **`rust/kindle_kernels.rs`:** Micro-kernels de imagem otimizados para Cortex-A9 sem `sdiv`/`udiv` — usa LUT L1 de 256 bytes (`LUT_CARTA_Y8`) e multiplicação em ponto fixo (`/ 9` → `(* 7282) >> 16` exato para `0..2295`; `* 0.4` → `(* 26214) >> 16`).
 * **`rust/indexador_rapido.rs`:** Varre toda a biblioteca lendo apenas `<= 40 KiB` por arquivo (cabeçalho + trailer), indexando `23` livros (`174 MB`) em `84,78 ms`.
+* **`rust/shell_fb.rs`:** Interface/Launcher Nativo em Rust direto em `/dev/fb0` (`--shell <pasta>`, `render_tela_ms = 3,38 ms` no Cortex-A9 NEON) com leitura de bateria (`BD71827`), controle de brilho (`/sys/class/backlight/bl`), paginação de biblioteca, abertura direta no KOReader (`./reader.lua`) e botão **"Amazon"** com wrapper seguro (`SIGSTOP`/`SIGCONT` em `cvm`/`KPPMainApp`/`awesome` preservando `powerd`/`lipcd`/`rex_hall`).
 
 ### Passo 4 — Persistência Segura no Boot (Boot Guard 60 s)
 Instale o job Upstart em `/etc/upstart/kindle_otimizacao_guard.conf` (remontando `/` como `rw` apenas durante a escrita e devolvendo imediatamente para `ro`):
@@ -173,7 +175,7 @@ sh medir_deepsleep_8h.sh finalizar  # mede % Deep Sleep, mA reais e saúde quím
    * **Key Hardware Findings:** Internal eMMC is `/dev/mmcblk1`; `128 MB` `/dev/zram0` is natively enabled on FW `5.18.1.1.1`; `ondemand` sysfs lives at `/sys/devices/system/cpu/cpufreq/ondemand/`; stock DTB exposes only `396 MHz` and `996 MHz`.
 1. **Full `SHA-256` Backups (Mandatory):** Back up the entire USB partition (B1) and raw eMMC partitions `mmcblk1boot0/1`, `p1`..`p9` (B2) with verified `SHA-256` manifests.
 2. **E-Ink PDF Optimization:** Run `scripts/otimizar_pdfs_eink.py` to convert embedded RGB images to native E-Ink Grayscale (`<= 1072×1448`) while preserving vector text, TOC, and page integrity.
-3. **Static Rust ARMv7 Compilation:** Cross-compile `rust/supervisor.rs`, `rust/kindle_kernels.rs` (256 B L1 LUT + fixed-point `/9` and `*0.4` with zero `__aeabi_uidiv`), and `rust/indexador_rapido.rs` (`84.78 ms` library scan) targeting `armv7-unknown-linux-musleabihf` with `-C target-cpu=cortex-a9`.
+3. **Static Rust ARMv7 + NEON Compilation:** Cross-compile `rust/supervisor.rs`, `rust/kindle_kernels.rs` (256 B L1 LUT + fixed-point `/9` and `*0.4` with zero `__aeabi_uidiv`), `rust/indexador_rapido.rs` (`84.78 ms` library scan), and `rust/shell_fb.rs` (native `/dev/fb0` Rust UI shell rendering a full `1072×1448` screen in **`3.38 ms`** with direct backlight/battery control and KOReader launch) targeting `armv7-unknown-linux-musleabihf` with `-C target-cpu=cortex-a9 -C target-feature=+crt-static,+neon,+vfp3,+d32`.
 4. **Boot Guard (`60 s` Dead Man's Switch):** Register `/etc/upstart/kindle_otimizacao_guard.conf` calling the Rust supervisor (`0.780 s` runtime, direct `mount(2)` `MS_NOATIME`, 26 daemons paused, vital services preserved, USB `MODO_SEGURO` escape hatch), immediately remounting `/` back to `ro`.
 5. **KOReader `SIGSTOP`/`SIGCONT` Calibration:** Pause `cvm`/`KPPMainApp` during reading (keeping `powerd`/`rex_hall`/`Xorg` alive), prevent `koreader.sh` from restarting disabled bloat services on exit, and apply `scripts/settings.reader.lua`.
 6. **Zero-Observer-Effect 8h Deep Sleep Test:** Use `scripts/medir_deepsleep_8h.sh` to measure `CLOCK_BOOTTIME - CLOCK_MONOTONIC`, true standby mA, and Li-Po chemical health (`charge_full / charge_full_design`).
