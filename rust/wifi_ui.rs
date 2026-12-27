@@ -4,7 +4,11 @@
 //! concatenado — todos os argumentos passam via array direto em `Command::new`), usando
 //! waveform `DU` (~120 ms) para digitação ágil de senhas e alternância de Modo Avião.
 
-use crate::tipografia::{desenhar_texto_utf8_y8, preencher_retangulo_y8};
+use crate::tipografia::desenhar_texto_utf8_y8;
+use crate::ui_moderna::{
+    desenhar_cartao_aero_y8, desenhar_degrade_arredondado_y8, desenhar_pilula_y8,
+    desenhar_texto_centralizado_y8, desenhar_texto_limitado_y8, desenhar_toggle_aero_y8,
+};
 use std::collections::HashMap;
 use std::process::Command;
 
@@ -101,52 +105,38 @@ impl EstadoWifiUi {
     }
 
     fn desenhar_lista_redes(&self, buf: &mut [u8], w: usize, h: usize) {
-        // Cabeçalho
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 116, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 24, 18, "GERENCIADOR WI-FI / MODO AVIAO", 3, 0xFF);
+        desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xF8, 0xE6);
+        desenhar_cartao_aero_y8(buf, w, h, 18, 10, w - 36, 104, 22, 0x36, 0x10, 0x00);
+        desenhar_texto_limitado_y8(buf, w, h, 42, 24, w - 210, "GERENCIADOR WI-FI / AVIAO", 3, 0xFF);
         let atual = match (&self.wifi_ligado, &self.ssid_atual) {
             (false, _) => "Status: MODO AVIAO (Desligado)".to_string(),
             (true, Some(s)) => format!("Conectado: {s}"),
             (true, None) => "Wi-Fi: Ligado (Desconectado)".to_string(),
         };
-        desenhar_texto_utf8_y8(buf, w, h, 24, 68, &atual, 2, 0xFF);
+        desenhar_texto_limitado_y8(buf, w, h, 42, 68, w - 210, &atual, 2, 0xE0);
+        desenhar_toggle_aero_y8(buf, w, h, w - 150, 39, self.wifi_ligado);
 
-        // Faixa de status
-        desenhar_texto_utf8_y8(buf, w, h, 24, 132, &self.status_msg, 2, 0x33);
-        preencher_retangulo_y8(buf, w, h, 20, 170, w - 40, 2, 0x00);
+        desenhar_texto_limitado_y8(buf, w, h, 30, 134, w - 60, &self.status_msg, 2, 0x33);
 
-        // Lista de até 8 redes (cada linha = 136 px de altura)
-        let y0 = 184;
+        // Lista de até 8 redes em Cartões Aero arredondados
+        let y0 = 180;
         let alt_linha = 136;
         for (i, rede) in self.redes.iter().take(8).enumerate() {
             let y = y0 + i * alt_linha;
-            if i > 0 {
-                preencher_retangulo_y8(buf, w, h, 24, y, w - 48, 2, 0xAA);
-            }
+            desenhar_cartao_aero_y8(buf, w, h, 24, y + 6, w - 48, alt_linha - 14, 18, 0xFF, 0xEE, 0x44);
             let cadeado = if rede.protegida { "[SENHA]" } else { "[ABERTA]" };
             let titulo = format!("{}  {}", rede.ssid, cadeado);
-            desenhar_texto_utf8_y8(buf, w, h, 32, y + 24, &titulo, 3, 0x00);
-            let sub = format!("Sinal: {} dBm  |  Toque para conectar", rede.sinal_dbm);
-            desenhar_texto_utf8_y8(buf, w, h, 32, y + 76, &sub, 2, 0x55);
+            desenhar_texto_limitado_y8(buf, w, h, 46, y + 26, w - 92, &titulo, 3, 0x00);
+            let sub = format!("Sinal: {} dBm | Toque para conectar", rede.sinal_dbm);
+            desenhar_texto_limitado_y8(buf, w, h, 46, y + 76, w - 92, &sub, 2, 0x55);
         }
 
-        // Rodapé com 3 botões grandes (357x132 px cada): Modo Avião | Atualizar | Voltar
         let y_rod = h.saturating_sub(132);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
-        let btn_aviao = if self.wifi_ligado {
-            "Ativar Aviao"
-        } else {
-            "Ligar Wi-Fi"
-        };
-        let botoes = [btn_aviao, "Atualizar", "Voltar"];
-        let bw = w / 3;
-        for (i, txt) in botoes.iter().enumerate() {
-            let x = i * bw;
-            if i > 0 {
-                preencher_retangulo_y8(buf, w, h, x, y_rod + 14, 2, 104, 0x00);
-            }
-            desenhar_texto_utf8_y8(buf, w, h, x + 36, y_rod + 52, txt, 3, 0x00);
-        }
+        let btn_aviao = if self.wifi_ligado { "Ativar Aviao" } else { "Ligar Wi-Fi" };
+        let bw = (w - 48) / 3;
+        desenhar_pilula_y8(buf, w, h, 24, y_rod + 22, bw - 12, 86, false, btn_aviao, "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw + 6, y_rod + 22, bw - 12, 86, false, "Atualizar", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw * 2 + 12, y_rod + 22, bw - 12, 86, true, "Voltar", "");
     }
 
     fn desenhar_teclado(
@@ -158,26 +148,22 @@ impl EstadoWifiUi {
         senha: &str,
         shift: bool,
     ) {
-        // Cabeçalho
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 112, 0x00);
+        desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xF8, 0xE6);
+        desenhar_cartao_aero_y8(buf, w, h, 18, 10, w - 36, 102, 22, 0x36, 0x10, 0x00);
         let cab = format!("SENHA WI-FI: {ssid}");
-        desenhar_texto_utf8_y8(buf, w, h, 24, 24, &cab, 3, 0xFF);
-        desenhar_texto_utf8_y8(buf, w, h, 24, 72, "Digite a senha e toque em CONECTAR", 2, 0xFF);
+        desenhar_texto_utf8_y8(buf, w, h, 42, 24, &cab, 3, 0xFF);
+        desenhar_texto_utf8_y8(buf, w, h, 42, 68, "Digite a senha e toque em CONECTAR", 2, 0xE0);
 
-        // Campo de texto da senha (y = 140..250)
-        preencher_retangulo_y8(buf, w, h, 28, 144, w - 56, 96, 0xF4);
-        preencher_retangulo_y8(buf, w, h, 28, 144, w - 56, 3, 0x00);
-        preencher_retangulo_y8(buf, w, h, 28, 237, w - 56, 3, 0x00);
-        preencher_retangulo_y8(buf, w, h, 28, 144, 3, 96, 0x00);
-        preencher_retangulo_y8(buf, w, h, w - 31, 144, 3, 96, 0x00);
+        // Campo de texto em cápsula Aero arredondada
+        desenhar_cartao_aero_y8(buf, w, h, 28, 140, w - 56, 98, 24, 0xFF, 0xF0, 0x22);
         let exib = if senha.is_empty() {
             "(digite a senha abaixo)".to_string()
         } else {
             format!("{senha}_")
         };
-        desenhar_texto_utf8_y8(buf, w, h, 46, 176, &exib, 3, 0x00);
+        desenhar_texto_centralizado_y8(buf, w, h, 38, 140, w - 76, 98, &exib, 3, 0x00);
 
-        // Teclado QWERTY 5 linhas (y = 320..1240, cada linha 180 px, 10 colunas = 107 px)
+        // Teclado QWERTY 5 linhas com teclas Aero arredondadas e texto perfeitamente centralizado
         let linhas = teclado_linhas(shift);
         let y_ini = 320;
         let alt_lin = 180;
@@ -187,27 +173,39 @@ impl EstadoWifiUi {
             let kw = w / cols;
             for (c, rot) in teclas.iter().enumerate() {
                 let x = c * kw;
-                preencher_retangulo_y8(buf, w, h, x + 4, y + 6, kw - 8, alt_lin - 14, 0xF0);
-                preencher_retangulo_y8(buf, w, h, x + 4, y + 6, kw - 8, 2, 0x00);
-                preencher_retangulo_y8(buf, w, h, x + 4, y + alt_lin - 10, kw - 8, 2, 0x00);
-                preencher_retangulo_y8(buf, w, h, x + 4, y + 6, 2, alt_lin - 14, 0x00);
-                preencher_retangulo_y8(buf, w, h, x + kw - 6, y + 6, 2, alt_lin - 14, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, x + 22, y + 70, rot, 3, 0x00);
+                desenhar_cartao_aero_y8(
+                    buf,
+                    w,
+                    h,
+                    x + 5,
+                    y + 8,
+                    kw - 10,
+                    alt_lin - 16,
+                    16,
+                    0xFF,
+                    0xE6,
+                    0x33,
+                );
+                desenhar_texto_centralizado_y8(
+                    buf,
+                    w,
+                    h,
+                    x + 5,
+                    y + 8,
+                    kw - 10,
+                    alt_lin - 16,
+                    rot,
+                    3,
+                    0x00,
+                );
             }
         }
 
-        // Rodapé do teclado: Cancelar | Limpar | CONECTAR (y = 1280..1448)
         let y_rod = h.saturating_sub(148);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
-        let acoes = ["Cancelar", "Limpar", "CONECTAR"];
-        let bw = w / 3;
-        for (i, txt) in acoes.iter().enumerate() {
-            let x = i * bw;
-            if i > 0 {
-                preencher_retangulo_y8(buf, w, h, x, y_rod + 14, 2, 118, 0x00);
-            }
-            desenhar_texto_utf8_y8(buf, w, h, x + 56, y_rod + 56, txt, 3, 0x00);
-        }
+        let bw = (w - 48) / 3;
+        desenhar_pilula_y8(buf, w, h, 24, y_rod + 26, bw - 12, 92, false, "Cancelar", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw + 6, y_rod + 26, bw - 12, 92, false, "Limpar", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw * 2 + 12, y_rod + 26, bw - 12, 92, true, "CONECTAR", "");
     }
 
     pub fn processar_toque(

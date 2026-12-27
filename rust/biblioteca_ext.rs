@@ -16,6 +16,7 @@ const ARQ_ESTADO_BIBLIOTECA: &str = "/var/local/kindle-controle/biblioteca_estad
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OrdenacaoBiblioteca {
     Recentes,
+    DataEnvio,
     Alfabetica,
     Formato,
     NaoLidos,
@@ -25,7 +26,8 @@ pub enum OrdenacaoBiblioteca {
 impl OrdenacaoBiblioteca {
     pub fn proxima(self) -> Self {
         match self {
-            Self::Recentes => Self::Alfabetica,
+            Self::Recentes => Self::DataEnvio,
+            Self::DataEnvio => Self::Alfabetica,
             Self::Alfabetica => Self::Formato,
             Self::Formato => Self::NaoLidos,
             Self::NaoLidos => Self::Lidos,
@@ -33,9 +35,22 @@ impl OrdenacaoBiblioteca {
         }
     }
 
+    /// Rótulo compacto (até 7 chars) para caber em escala 2 legível no botão pílula do rodapé.
     pub fn rotulo(self) -> &'static str {
         match self {
+            Self::Recentes => "Recente",
+            Self::DataEnvio => "DataEnv",
+            Self::Alfabetica => "A-Z",
+            Self::Formato => "Formato",
+            Self::NaoLidos => "NaoLido",
+            Self::Lidos => "Lidos",
+        }
+    }
+
+    pub fn rotulo_completo(self) -> &'static str {
+        match self {
             Self::Recentes => "Recentes",
+            Self::DataEnvio => "Data de envio",
             Self::Alfabetica => "A-Z",
             Self::Formato => "Formato",
             Self::NaoLidos => "Nao lidos",
@@ -55,6 +70,10 @@ pub struct MetaLivroUsuario {
     pub ultimo_acesso_ts: u64,
     pub lido: bool,
     pub colecao: Option<String>,
+    #[serde(default)]
+    pub ultima_pagina: Option<u32>,
+    #[serde(default)]
+    pub total_paginas: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +127,23 @@ impl EstadoBibliotecaPersistente {
         self.ultimo_livro = Some(nome_arquivo.to_string());
         let entry = self.livros.entry(nome_arquivo.to_string()).or_default();
         entry.ultimo_acesso_ts = agora;
+    }
+
+    pub fn registrar_ultima_pagina(
+        &mut self,
+        nome_arquivo: &str,
+        ultima_pagina: u32,
+        total_paginas: Option<u32>,
+    ) {
+        let entry = self.livros.entry(nome_arquivo.to_string()).or_default();
+        if ultima_pagina > 0 {
+            entry.ultima_pagina = Some(ultima_pagina);
+        }
+        if let Some(tot) = total_paginas {
+            if tot > 0 {
+                entry.total_paginas = Some(tot);
+            }
+        }
     }
 
     pub fn alternar_lido(&mut self, nome_arquivo: &str) -> bool {
@@ -166,6 +202,102 @@ pub fn extrair_percent_finished_lua(lua: &str) -> Option<u8> {
     None
 }
 
+/// Extrai um campo inteiro Lua como `["last_page"] = 42,` ou `["doc_pages"] = 212,`.
+pub fn extrair_u32_lua(lua: &str, chave: &str) -> Option<u32> {
+    let padrao = format!("[\"{chave}\"]");
+    for linha in lua.lines() {
+        if let Some(pos) = linha.find(&padrao) {
+            let resto = &linha[pos + padrao.len()..];
+            if let Some(eq) = resto.find('=') {
+                let num_str = resto[eq + 1..].trim().trim_end_matches(',').trim();
+                if let Ok(val) = num_str.parse::<u32>() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Lê `(ultima_pagina, total_paginas)` salvos pelo KOReader em `<livro>.sdr/metadata.*.lua`.
+pub fn ler_ultima_pagina_koreader(dir_livros: &Path, nome_arquivo: &str) -> Option<(u32, Option<u32>)> {
+    let stem = Path::new(nome_arquivo).file_stem()?.to_str()?;
+    let sdr = dir_livros.join(format!("{stem}.sdr"));
+    if !sdr.is_dir() {
+        return None;
+    }
+    let entries = fs::read_dir(&sdr).ok()?;
+    for e in entries.flatten() {
+        let p = e.path();
+        if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
+            if n.starts_with("metadata.") && n.ends_with(".lua") {
+                if let Ok(txt) = fs::read_to_string(&p) {
+                    let pag = extrair_u32_lua(&txt, "last_page");
+                    let tot = extrair_u32_lua(&txt, "doc_pages");
+                    if let Some(p_num) = pag {
+                        return Some((p_num, tot));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Se o arquivo `.sdr/metadata.*.lua` existir sem `["last_page"]` (ou resetado para 1),
+/// injeta a última página registrada pelo usuário para garantir retorno exato ao reabrir o livro.
+pub fn sincronizar_ultima_pagina_no_sdr(dir_livros: &Path, nome_arquivo: &str, pagina: u32) {
+    if pagina <= 1 {
+        return;
+    }
+    let Some(stem) = Path::new(nome_arquivo).file_stem().and_then(|s| s.to_str()) else {
+        return;
+    };
+    let sdr = dir_livros.join(format!("{stem}.sdr"));
+    let Ok(entries) = fs::read_dir(&sdr) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let Some(n) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !(n.starts_with("metadata.") && n.ends_with(".lua")) {
+            continue;
+        }
+        let Ok(txt) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let atual = extrair_u32_lua(&txt, "last_page");
+        if atual == Some(pagina) || atual.unwrap_or(0) > 1 {
+            continue;
+        }
+        let novo = if txt.contains("[\"last_page\"]") {
+            let mut linhas: Vec<String> = Vec::new();
+            for l in txt.lines() {
+                if l.contains("[\"last_page\"]") {
+                    linhas.push(format!("    [\"last_page\"] = {pagina},"));
+                } else {
+                    linhas.push(l.to_string());
+                }
+            }
+            linhas.join("\n") + "\n"
+        } else if let Some(pos_fim) = txt.rfind('}') {
+            let mut s = String::with_capacity(txt.len() + 40);
+            s.push_str(&txt[..pos_fim]);
+            s.push_str(&format!("    [\"last_page\"] = {pagina},\n"));
+            s.push_str(&txt[pos_fim..]);
+            s
+        } else {
+            continue;
+        };
+        let tmp = p.with_extension("lua.tmp");
+        if fs::write(&tmp, novo).is_ok() {
+            let _ = fs::rename(&tmp, &p);
+        }
+    }
+}
+
 /// Aplica busca (case-insensitive) + filtro/ordenação sobre os livros em RAM (< 0,2 ms).
 pub fn filtrar_e_ordenar_livros(
     todos: &[EntradaLivroCatalogo],
@@ -196,6 +328,14 @@ pub fn filtrar_e_ordenar_livros(
                 let ta = estado.livros.get(&todos[a].arquivo).map(|m| m.ultimo_acesso_ts).unwrap_or(0);
                 let tb = estado.livros.get(&todos[b].arquivo).map(|m| m.ultimo_acesso_ts).unwrap_or(0);
                 tb.cmp(&ta)
+                    .then_with(|| todos[a].arquivo.to_lowercase().cmp(&todos[b].arquivo.to_lowercase()))
+            });
+        }
+        OrdenacaoBiblioteca::DataEnvio => {
+            indices.sort_by(|&a, &b| {
+                todos[b]
+                    .modificado_ts
+                    .cmp(&todos[a].modificado_ts)
                     .then_with(|| todos[a].arquivo.to_lowercase().cmp(&todos[b].arquivo.to_lowercase()))
             });
         }
@@ -251,8 +391,10 @@ mod tests {
 
     #[test]
     fn parser_progresso_lua_koreader_funciona() {
-        let lua = "return {\n    [\"percent_finished\"] = 0.6425,\n}\n";
+        let lua = "return {\n    [\"percent_finished\"] = 0.6425,\n    [\"last_page\"] = 87,\n    [\"doc_pages\"] = 200,\n}\n";
         assert_eq!(extrair_percent_finished_lua(lua), Some(64));
+        assert_eq!(extrair_u32_lua(lua, "last_page"), Some(87));
+        assert_eq!(extrair_u32_lua(lua, "doc_pages"), Some(200));
     }
 
     #[test]
@@ -263,12 +405,14 @@ mod tests {
                 formato: "pdf".into(),
                 tamanho_bytes: 100,
                 paginas_estimadas: None,
+                modificado_ts: 1000,
             },
             EntradaLivroCatalogo {
                 arquivo: "Alfa.epub".into(),
                 formato: "epub".into(),
                 tamanho_bytes: 200,
                 paginas_estimadas: None,
+                modificado_ts: 2500,
             },
         ];
         let mut est = EstadoBibliotecaPersistente::default();
@@ -278,6 +422,8 @@ mod tests {
                 ultimo_acesso_ts: 999,
                 lido: false,
                 colecao: None,
+                ultima_pagina: Some(42),
+                total_paginas: Some(120),
             },
         );
         let ord = filtrar_e_ordenar_livros(&livros, &est, "");

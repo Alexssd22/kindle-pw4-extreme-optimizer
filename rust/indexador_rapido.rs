@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Instant, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EntradaLivroCatalogo {
@@ -14,6 +14,8 @@ pub struct EntradaLivroCatalogo {
     pub formato: String,
     pub tamanho_bytes: u64,
     pub paginas_estimadas: Option<u32>,
+    #[serde(default)]
+    pub modificado_ts: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,10 +104,17 @@ pub fn indexar_biblioteca_rapida(dir: &Path) -> Result<CatalogoRapido, String> {
             Some(n) => n.to_string(),
             None => continue,
         };
-        if nome.starts_with('.') {
+        if nome.starts_with('.') || nome.eq_ignore_ascii_case("My Clippings.txt") {
             continue;
         }
-        let tam = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let meta_fs = entry.metadata().ok();
+        let tam = meta_fs.as_ref().map(|m| m.len()).unwrap_or(0);
+        let modificado_ts = meta_fs
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         tamanho_total += tam;
         let pags = if ext == "pdf" {
             estimar_paginas_pdf_rapido(&path, tam)
@@ -117,6 +126,7 @@ pub fn indexar_biblioteca_rapida(dir: &Path) -> Result<CatalogoRapido, String> {
             formato: ext,
             tamanho_bytes: tam,
             paginas_estimadas: pags,
+            modificado_ts,
         });
     }
 

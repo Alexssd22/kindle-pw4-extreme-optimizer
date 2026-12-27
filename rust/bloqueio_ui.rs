@@ -5,7 +5,11 @@
 //! na tela inicial (digita senha antiga -> define e confirma nova senha) e "Formatar" com
 //! confirmação dupla obrigatória (`0000` -> nova senha permanente).
 
-use crate::tipografia::{desenhar_texto_utf8_y8, preencher_retangulo_y8};
+use crate::tipografia::desenhar_texto_utf8_y8;
+use crate::ui_moderna::{
+    desenhar_cartao_aero_y8, desenhar_degrade_arredondado_y8, desenhar_pilula_y8,
+    desenhar_texto_centralizado_y8, desenhar_texto_limitado_y8,
+};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -74,15 +78,15 @@ impl EstadoBloqueioUi {
     }
 
     pub fn desenhar(&self, buf: &mut [u8], w: usize, h: usize) {
-        buf.fill(0xFF);
+        desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xFA, 0xE6);
 
         if self.modo == ModoBloqueio::ConfirmarFormatacao {
             self.desenhar_confirmacao_formatacao(buf, w, h);
             return;
         }
 
-        // Cabeçalho
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 128, 0x00);
+        // Cabeçalho Aero em degradê escuro arredondado
+        desenhar_cartao_aero_y8(buf, w, h, 20, 14, w - 40, 118, 22, 0x36, 0x10, 0x00);
         let titulo = match self.modo {
             ModoBloqueio::DigitarSenha => "KINDLE BLOQUEADO",
             ModoBloqueio::AlterarVerificarAntiga => "ALTERAR SENHA (ETAPA 1/3)",
@@ -90,15 +94,11 @@ impl EstadoBloqueioUi {
             ModoBloqueio::ConfirmarNovaSenha { .. } => "CONFIRMAR NOVA SENHA",
             ModoBloqueio::ConfirmarFormatacao => "FORMATAR KINDLE",
         };
-        desenhar_texto_utf8_y8(buf, w, h, 28, 24, titulo, 3, 0xFF);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 76, &self.mensagem, 2, 0xFF);
+        desenhar_texto_limitado_y8(buf, w, h, 46, 30, w - 92, titulo, 3, 0xFF);
+        desenhar_texto_limitado_y8(buf, w, h, 46, 82, w - 92, &self.mensagem, 2, 0xE0);
 
-        // Campo de asteriscos (y = 176..280)
-        preencher_retangulo_y8(buf, w, h, 140, 176, w - 280, 100, 0xF4);
-        preencher_retangulo_y8(buf, w, h, 140, 176, w - 280, 3, 0x00);
-        preencher_retangulo_y8(buf, w, h, 140, 273, w - 280, 3, 0x00);
-        preencher_retangulo_y8(buf, w, h, 140, 176, 3, 100, 0x00);
-        preencher_retangulo_y8(buf, w, h, w - 143, 176, 3, 100, 0x00);
+        // Campo de senha em cápsula Aero arredondada (y = 172..274)
+        desenhar_cartao_aero_y8(buf, w, h, 130, 172, w - 260, 102, 28, 0xFF, 0xF0, 0x22);
 
         let mascarado: String = "* ".repeat(self.digitado.len());
         let exib = if mascarado.is_empty() {
@@ -106,9 +106,9 @@ impl EstadoBloqueioUi {
         } else {
             mascarado.trim_end()
         };
-        desenhar_texto_utf8_y8(buf, w, h, 180, 212, exib, 3, 0x00);
+        desenhar_texto_centralizado_y8(buf, w, h, 130, 172, w - 260, 102, exib, 3, 0x00);
 
-        // Teclado numérico grande 3x4 (y = 340..1200)
+        // Teclado numérico grande 3x4 com teclas Aero arredondadas (y = 340..1200)
         let grade = [
             ["1", "2", "3"],
             ["4", "5", "6"],
@@ -125,58 +125,70 @@ impl EstadoBloqueioUi {
             let y = y_ini + r * alt_lin;
             for (c, rot) in linha.iter().enumerate() {
                 let x = marg_x + c * kw;
-                preencher_retangulo_y8(buf, w, h, x + 12, y + 12, kw - 24, alt_lin - 24, 0xF0);
-                preencher_retangulo_y8(buf, w, h, x + 12, y + 12, kw - 24, 3, 0x00);
-                preencher_retangulo_y8(buf, w, h, x + 12, y + alt_lin - 15, kw - 24, 3, 0x00);
-                preencher_retangulo_y8(buf, w, h, x + 12, y + 12, 3, alt_lin - 24, 0x00);
-                preencher_retangulo_y8(buf, w, h, x + kw - 15, y + 12, 3, alt_lin - 24, 0x00);
-                let tx = x + (kw / 2).saturating_sub(rot.len() * 11);
-                desenhar_texto_utf8_y8(buf, w, h, tx, y + 88, rot, 3, 0x00);
+                desenhar_cartao_aero_y8(
+                    buf,
+                    w,
+                    h,
+                    x + 14,
+                    y + 14,
+                    kw - 28,
+                    alt_lin - 28,
+                    24,
+                    0xFF,
+                    0xE4,
+                    0x33,
+                );
+                desenhar_texto_centralizado_y8(
+                    buf,
+                    w,
+                    h,
+                    x + 14,
+                    y + 14,
+                    kw - 28,
+                    alt_lin - 28,
+                    rot,
+                    3,
+                    0x00,
+                );
             }
         }
 
-        // Rodapé contextual
+        // Rodapé contextual em Pílulas Aero
         let y_rod = h.saturating_sub(148);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
         match self.modo {
             ModoBloqueio::DigitarSenha => {
-                // 4 botões grandes (268 px cada): Formatar | Alt. Senha | Amazon | ENTRAR
-                let bw = w / 4;
-                for i in 1..4 {
-                    preencher_retangulo_y8(buf, w, h, bw * i, y_rod + 14, 2, 118, 0x00);
+                let bw = (w - 32) / 4;
+                let labels = [("Formatar", false), ("Alt.Senha", false), ("Amazon", false), ("ENTRAR", true)];
+                for (i, (rot, dest)) in labels.iter().enumerate() {
+                    let x = 16 + i * bw;
+                    desenhar_pilula_y8(buf, w, h, x + 8, y_rod + 28, bw - 16, 92, *dest, rot, "");
                 }
-                desenhar_texto_utf8_y8(buf, w, h, 26, y_rod + 56, "Formatar", 3, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, bw + 14, y_rod + 56, "Alt.Senha", 3, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, bw * 2 + 44, y_rod + 56, "Amazon", 3, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, bw * 3 + 44, y_rod + 56, "ENTRAR", 3, 0x00);
             }
             ModoBloqueio::AlterarVerificarAntiga => {
-                let bw = w / 2;
-                preencher_retangulo_y8(buf, w, h, bw, y_rod + 14, 2, 118, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, 120, y_rod + 56, "Cancelar", 3, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, bw + 80, y_rod + 56, "CONFIRMAR", 3, 0x00);
+                let bw = (w - 48) / 2;
+                desenhar_pilula_y8(buf, w, h, 24, y_rod + 28, bw - 12, 92, false, "Cancelar", "");
+                desenhar_pilula_y8(buf, w, h, 24 + bw + 12, y_rod + 28, bw - 12, 92, true, "CONFIRMAR", "");
             }
             ModoBloqueio::DefinirNovaSenha => {
-                let bw = w / 2;
-                preencher_retangulo_y8(buf, w, h, bw, y_rod + 14, 2, 118, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, 120, y_rod + 56, "Cancelar", 3, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, bw + 96, y_rod + 56, "AVANCAR", 3, 0x00);
+                let bw = (w - 48) / 2;
+                desenhar_pilula_y8(buf, w, h, 24, y_rod + 28, bw - 12, 92, false, "Cancelar", "");
+                desenhar_pilula_y8(buf, w, h, 24 + bw + 12, y_rod + 28, bw - 12, 92, true, "AVANCAR", "");
             }
             ModoBloqueio::ConfirmarNovaSenha { .. } => {
-                let bw = w / 2;
-                preencher_retangulo_y8(buf, w, h, bw, y_rod + 14, 2, 118, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, 120, y_rod + 56, "Voltar", 3, 0x00);
-                desenhar_texto_utf8_y8(buf, w, h, bw + 66, y_rod + 56, "SALVAR SENHA", 3, 0x00);
+                let bw = (w - 48) / 2;
+                desenhar_pilula_y8(buf, w, h, 24, y_rod + 28, bw - 12, 92, false, "Voltar", "");
+                desenhar_pilula_y8(buf, w, h, 24 + bw + 12, y_rod + 28, bw - 12, 92, true, "SALVAR SENHA", "");
             }
             ModoBloqueio::ConfirmarFormatacao => {}
         }
     }
 
     fn desenhar_confirmacao_formatacao(&self, buf: &mut [u8], w: usize, h: usize) {
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 136, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 28, "ATENCAO: FORMATAR KINDLE", 3, 0xFF);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 82, "Acao irreversivel - leia antes de confirmar", 2, 0xFF);
+        desenhar_cartao_aero_y8(buf, w, h, 20, 16, w - 40, 128, 24, 0x36, 0x10, 0x00);
+        desenhar_texto_utf8_y8(buf, w, h, 46, 36, "ATENCAO: FORMATAR KINDLE", 3, 0xFF);
+        desenhar_texto_utf8_y8(buf, w, h, 46, 88, "Acao irreversivel - leia antes de confirmar", 2, 0xE0);
 
+        desenhar_cartao_aero_y8(buf, w, h, 32, 180, w - 64, 960, 24, 0xFF, 0xEE, 0x33);
         let avisos = [
             "Esta opcao serve para recuperar acesso se voce",
             "esqueceu a senha do Kindle.",
@@ -192,15 +204,13 @@ impl EstadoBloqueioUi {
             "  cadastrar uma NOVA senha permanente.",
         ];
         for (i, linha) in avisos.iter().enumerate() {
-            desenhar_texto_utf8_y8(buf, w, h, 44, 200 + i * 56, linha, 2, 0x00);
+            desenhar_texto_utf8_y8(buf, w, h, 64, 224 + i * 58, linha, 2, 0x00);
         }
 
-        let y_rod = h.saturating_sub(160);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
-        let bw = w / 2;
-        preencher_retangulo_y8(buf, w, h, bw, y_rod + 14, 2, 130, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 140, y_rod + 62, "CANCELAR", 3, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, bw + 44, y_rod + 62, "CONFIRMAR FORMATAR", 3, 0x00);
+        let y_rod = h.saturating_sub(156);
+        let bw = (w - 48) / 2;
+        desenhar_pilula_y8(buf, w, h, 24, y_rod + 28, bw - 12, 96, false, "CANCELAR", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw + 12, y_rod + 28, bw - 12, 96, true, "CONFIRMAR FORMATAR", "");
     }
 
     pub fn processar_toque(

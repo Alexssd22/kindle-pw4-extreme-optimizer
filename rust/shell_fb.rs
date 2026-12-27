@@ -8,7 +8,8 @@
 //! motor C/C++ do KOReader e botão "Amazon" para retorno instantâneo.
 
 use crate::biblioteca_ext::{
-    filtrar_e_ordenar_livros, ler_progresso_koreader, EstadoBibliotecaPersistente, ModoVisualizacao,
+    filtrar_e_ordenar_livros, ler_progresso_koreader, ler_ultima_pagina_koreader,
+    sincronizar_ultima_pagina_no_sdr, EstadoBibliotecaPersistente, ModoVisualizacao,
 };
 use crate::bloqueio_ui::{EstadoBloqueioUi, ModoBloqueio, ResultadoBloqueio};
 use crate::config_ui::{
@@ -25,19 +26,24 @@ const EV_SW: u16 = 0x05;
 const SW_LID: u16 = 0x00;
 const KEY_POWER: u16 = 116;
 use crate::tipografia::{desenhar_texto_utf8_y8, preencher_retangulo_y8};
+use crate::ui_moderna::{
+    desenhar_barra_progresso_pilula_y8, desenhar_borda_arredondada_y8, desenhar_cartao_aero_y8,
+    desenhar_degrade_arredondado_y8, desenhar_pilula_y8, desenhar_retangulo_arredondado_y8,
+    desenhar_texto_centralizado_y8, desenhar_texto_limitado_y8,
+};
 use crate::wifi_ui::{EstadoWifiUi, ResultadoAcaoWifi};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Instant;
 
 const COLS_GRADE: usize = 3;
 const LINHAS_GRADE: usize = 3;
 const ITENS_POR_PAGINA: usize = COLS_GRADE * LINHAS_GRADE; // 9 capas por página
 const ALTURA_CABECALHO: usize = 112;
-const ALTURA_RODAPE: usize = 132;
+const ALTURA_RODAPE: usize = 144;
 const CAPA_W_PADRAO: usize = 260;
 const CAPA_H_PADRAO: usize = 310;
 
@@ -176,6 +182,8 @@ pub struct EstadoShellFb {
     pub config_ui: EstadoConfigUi,
     pub painel_brilho_aberto: bool,
     pub menu_livro_longo: Option<String>,
+    pub modo_seletor_boot: bool,
+    pub escolha_boot_amazon: bool,
     pub encerrado: bool,
     pub ultimo_render_ms: f64,
     pub capas_carregadas_ultima_tela: usize,
@@ -186,6 +194,9 @@ pub struct EstadoShellFb {
     inicio_toque_ms: u64,
     ultimo_toque_ms: u64,
     power_press_ms: Option<u64>,
+    pub acordou_de_repouso: bool,
+    pub ignorar_power_ate_ms: u64,
+    pub ultimo_power_ms: u64,
 }
 
 impl EstadoShellFb {
@@ -240,6 +251,8 @@ impl EstadoShellFb {
             config_ui: EstadoConfigUi::carregar(),
             painel_brilho_aberto: false,
             menu_livro_longo: None,
+            modo_seletor_boot: false,
+            escolha_boot_amazon: false,
             encerrado: false,
             ultimo_render_ms: 0.0,
             capas_carregadas_ultima_tela: 0,
@@ -250,7 +263,21 @@ impl EstadoShellFb {
             inicio_toque_ms: 0,
             ultimo_toque_ms: 0,
             power_press_ms: None,
+            acordou_de_repouso: false,
+            ignorar_power_ate_ms: 0,
+            ultimo_power_ms: 0,
         })
+    }
+
+    /// Zera todo estado transitório de toque após acordar do `PM_SUSPEND_MEM`
+    /// para evitar bloqueio de entrada na Tela de Bloqueio pós-suspensão.
+    pub fn resetar_estado_entrada_pos_resume(&mut self) {
+        self.toque_ativo = false;
+        self.inicio_toque_ms = 0;
+        self.ultimo_toque_ms = 0;
+        self.power_press_ms = None;
+        self.x_toque = 0;
+        self.y_toque = 0;
     }
 
     pub fn itens_por_pagina(&self) -> usize {
@@ -271,11 +298,16 @@ impl EstadoShellFb {
         }
     }
 
-    /// Renderiza Tela de Bloqueio, Wi-Fi, Configurações ou Grade Visual 3x3 (+ Modo Escuro).
+    /// Renderiza Seletor de Boot, Tela de Bloqueio, Wi-Fi, Configurações ou Grade Visual 3x3.
     pub fn desenhar_quadro(&mut self) {
         let t0 = Instant::now();
         let w = self.largura;
         let h = self.altura;
+        if self.modo_seletor_boot {
+            desenhar_tela_seletor_boot(&mut self.buffer_y8, w, h);
+            self.ultimo_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return;
+        }
         if self.bloqueio_ui.ativo {
             self.bloqueio_ui.desenhar(&mut self.buffer_y8, w, h);
             if self.config_ui.modo_escuro {
@@ -308,18 +340,30 @@ impl EstadoShellFb {
             self.ultimo_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
             return;
         }
-        self.buffer_y8.fill(0xFF);
+        self.buffer_y8.fill(0xF2);
         self.capas_carregadas_ultima_tela = 0;
 
-        // 1. Cabeçalho em faixa preta invertida
-        preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, 0, w, ALTURA_CABECALHO, 0x00);
+        // 1. Cabeçalho Aero em degradê escuro arredondado
+        desenhar_cartao_aero_y8(
+            &mut self.buffer_y8,
+            w,
+            h,
+            16,
+            10,
+            w - 32,
+            ALTURA_CABECALHO - 14,
+            22,
+            0x36,
+            0x10,
+            0x00,
+        );
         desenhar_texto_utf8_y8(
             &mut self.buffer_y8,
             w,
             h,
+            40,
             24,
-            18,
-            "KINDLE RUST OS - BIBLIOTECA",
+            "KINDLE RUST OS",
             3,
             0xFF,
         );
@@ -334,7 +378,7 @@ impl EstadoShellFb {
         let aviao_txt = if ler_wifi_ativo() { "WiFi" } else { "AVIAO" };
         let hora_txt = ler_hora_atual_hhmm();
         let status = format!(
-            "{} | Bat:{}% | Luz:{}% | {} | Tela:{}m | Pag.{}/{}",
+            "{} | Bat:{}% | Luz:{}% | {} | {}m | Pag.{}/{}",
             hora_txt,
             bat_pct,
             brilho_pct,
@@ -343,7 +387,7 @@ impl EstadoShellFb {
             self.pagina_atual + 1,
             self.total_paginas()
         );
-        desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, 24, 68, &status, 2, 0xFF);
+        desenhar_texto_limitado_y8(&mut self.buffer_y8, w, h, 40, 68, w - 80, &status, 2, 0xE8);
 
         // 2. Biblioteca: Grade Visual 3x3 com capas OU Lista Compacta
         let area_y0 = ALTURA_CABECALHO + 12;
@@ -391,10 +435,27 @@ impl EstadoShellFb {
                 let cx = col * cel_w;
                 let cy = area_y0 + lin * cel_h;
 
-                let capa_w = CAPA_W_PADRAO.min(cel_w.saturating_sub(24));
-                let capa_h = CAPA_H_PADRAO.min(cel_h.saturating_sub(74));
+                let capa_w = CAPA_W_PADRAO.min(cel_w.saturating_sub(52));
+                let capa_h = CAPA_H_PADRAO.min(cel_h.saturating_sub(100));
                 let bx = cx + (cel_w.saturating_sub(capa_w)) / 2;
-                let by = cy + 4;
+                let by = cy + 14;
+
+                // Cartão Aero elevado com sombra suave envolvendo cada livro
+                let card_x = cx + 12;
+                let card_w = cel_w - 24;
+                desenhar_cartao_aero_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    card_x,
+                    cy + 4,
+                    card_w,
+                    cel_h - 14,
+                    18,
+                    0xFF,
+                    0xEC,
+                    0x55,
+                );
 
                 let chave = fnv1a64(&livro.arquivo);
                 let carregou = if let Some(bytes) = self.cache_capas_ram.get(&chave) {
@@ -419,149 +480,151 @@ impl EstadoShellFb {
                     );
                 }
 
-                // Moldura fina preta 2 px ao redor da capa
-                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by, capa_w, 2, 0x00);
-                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by + capa_h - 2, capa_w, 2, 0x00);
-                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by, 2, capa_h, 0x00);
-                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx + capa_w - 2, by, 2, capa_h, 0x00);
+                // Moldura fina arredondada ao redor da capa
+                desenhar_borda_arredondada_y8(&mut self.buffer_y8, w, h, bx, by, capa_w, capa_h, 8, 2, 0x22);
 
-                // Barra de progresso de leitura (4 px abaixo da capa)
+                // Barra de progresso pílula moderna abaixo da capa
                 let pct = self.progresso_cache.get(&livro.arquivo).copied().unwrap_or(0);
                 let lido = self.estado_bib.livros.get(&livro.arquivo).map(|m| m.lido).unwrap_or(false);
-                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 4, capa_w, 5, 0xCC);
-                let fill_w = if lido {
-                    capa_w
-                } else {
-                    (capa_w * (pct as usize)) / 100
-                };
-                if fill_w > 0 {
-                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 4, fill_w, 5, 0x00);
-                }
+                desenhar_barra_progresso_pilula_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    bx,
+                    by + capa_h + 8,
+                    capa_w,
+                    8,
+                    if lido { 100 } else { pct },
+                );
 
-                let tit_curto = truncar_utf8(&livro.arquivo, 20);
-                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 13, &tit_curto, 2, 0x00);
+                // Título e subtítulo perfeitamente centralizados e limitados à largura interna do cartão
+                desenhar_texto_centralizado_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    card_x + 8,
+                    by + capa_h + 22,
+                    card_w - 16,
+                    26,
+                    &livro.arquivo,
+                    2,
+                    0x00,
+                );
                 let mb = livro.tamanho_bytes as f64 / (1024.0 * 1024.0);
+                let pag_salva = self
+                    .estado_bib
+                    .livros
+                    .get(&livro.arquivo)
+                    .and_then(|m| m.ultima_pagina);
                 let sub = if lido {
                     format!("LIDO | {:.1}MB", mb)
+                } else if let Some(p) = pag_salva {
+                    format!("Pag.{} | {}%", p, pct)
                 } else if pct > 0 {
                     format!("{}% | {:.1}MB", pct, mb)
                 } else {
                     format!("{} | {:.1}MB", livro.formato.to_uppercase(), mb)
                 };
-                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 37, &sub, 2, 0x55);
+                desenhar_texto_centralizado_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    card_x + 8,
+                    by + capa_h + 50,
+                    card_w - 16,
+                    22,
+                    &sub,
+                    2,
+                    0x55,
+                );
             }
         }
 
-        // Overlay opcional: Predefinições rápidas de Brilho (0% Off | - | 15% | 50% | 100% | +)
+        // Overlay opcional: Predefinições rápidas de Brilho em pílulas Aero
         if self.painel_brilho_aberto {
-            let py = h.saturating_sub(ALTURA_RODAPE + 116);
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, py, w, 116, 0xF2);
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, py, w, 4, 0x00);
+            let py = h.saturating_sub(ALTURA_RODAPE + 112);
+            desenhar_cartao_aero_y8(&mut self.buffer_y8, w, h, 14, py, w - 28, 102, 20, 0xF8, 0xE0, 0x22);
             let presets = ["0% Off", "Luz -", "15%", "50%", "100%", "Luz +"];
-            let pw = w / presets.len();
+            let pw = (w - 44) / presets.len();
             for (i, rot) in presets.iter().enumerate() {
-                let x = i * pw;
-                if i > 0 {
-                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, x, py + 12, 2, 92, 0x00);
-                }
-                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, x + 22, py + 44, rot, 3, 0x00);
+                let x = 22 + i * pw;
+                desenhar_pilula_y8(&mut self.buffer_y8, w, h, x + 6, py + 16, pw - 12, 70, i == 0, rot, "");
             }
         }
 
-        // Overlay opcional: Menu de Toque Longo na capa
+        // Overlay opcional: Menu de Toque Longo em Cartão Aero arredondado
         if let Some(ref nome_sel) = self.menu_livro_longo {
-            let mx = 110;
-            let my = 320;
-            let mw = w - 220;
-            let mh = 720;
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, mw, mh, 0xFF);
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, mw, 5, 0x00);
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my + mh - 5, mw, 5, 0x00);
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, 5, mh, 0x00);
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx + mw - 5, my, 5, mh, 0x00);
-
-            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, mw, 92, 0x00);
-            let cab = truncar_utf8(nome_sel, 32);
-            desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, mx + 24, my + 30, &cab, 3, 0xFF);
+            let mx = 96;
+            let my = 310;
+            let mw = w - 192;
+            let mh = 730;
+            desenhar_cartao_aero_y8(&mut self.buffer_y8, w, h, mx, my, mw, mh, 24, 0xFF, 0xEE, 0x11);
+            desenhar_degrade_arredondado_y8(&mut self.buffer_y8, w, h, mx + 4, my + 4, mw - 8, 86, 20, 0x36, 0x10);
+            desenhar_texto_centralizado_y8(
+                &mut self.buffer_y8,
+                w,
+                h,
+                mx + 16,
+                my + 4,
+                mw - 32,
+                86,
+                nome_sel,
+                3,
+                0xFF,
+            );
 
             let opcoes = [
                 "1. Abrir Livro (KOReader)",
-                "2. Marcar como Lido / Nao Lido",
-                "3. Alterar Colecao (Estudos/Tech/Leitura)",
+                "2. Marcar Lido / Nao Lido",
+                "3. Alterar Colecao",
                 "4. Excluir Livro do Kindle",
                 "5. Fechar Menu",
             ];
             for (i, op) in opcoes.iter().enumerate() {
-                let oy = my + 104 + i * 120;
-                if i > 0 {
-                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx + 20, oy, mw - 40, 2, 0x99);
-                }
-                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, mx + 36, oy + 42, op, 3, 0x00);
+                let oy = my + 106 + i * 118;
+                desenhar_pilula_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    mx + 26,
+                    oy + 10,
+                    mw - 52,
+                    92,
+                    i == 0,
+                    op,
+                    "",
+                );
             }
         }
 
-        // 3. Rodapé limpo com 6 botões grandes (178x132 px cada):
-        //    < Ant | Prox> | Luz | Ordem | Wi-Fi | Config
+        // 3. Rodapé moderno com 6 botões Pílula Aero arredondados
         let y_rodape = h.saturating_sub(ALTURA_RODAPE);
-        preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, y_rodape, w, 4, 0x00);
+        desenhar_degrade_arredondado_y8(&mut self.buffer_y8, w, h, 0, y_rodape, w, ALTURA_RODAPE, 0, 0xE6, 0xD6);
         let ordem_txt = self.estado_bib.ordenacao.rotulo();
         let luz_sub = format!("{}%", brilho_pct);
         let botoes = [
-            ("< Ant", ""),
-            ("Prox>", ""),
-            ("Luz", luz_sub.as_str()),
-            ("Ordem", ordem_txt),
-            ("Wi-Fi", aviao_txt),
-            ("Config", ""),
+            ("< Ant", "", false),
+            ("Prox>", "", false),
+            ("Luz", luz_sub.as_str(), self.painel_brilho_aberto),
+            ("Ordem", ordem_txt, false),
+            ("Wi-Fi", aviao_txt, false),
+            ("Config", "", true),
         ];
-        let larg_btn = w / botoes.len();
-        for (i, (linha1, linha2)) in botoes.iter().enumerate() {
-            let x = i * larg_btn;
-            if i > 0 {
-                preencher_retangulo_y8(
-                    &mut self.buffer_y8,
-                    w,
-                    h,
-                    x,
-                    y_rodape + 14,
-                    2,
-                    ALTURA_RODAPE.saturating_sub(28),
-                    0x00,
-                );
-            }
-            if linha2.is_empty() {
-                desenhar_texto_utf8_y8(
-                    &mut self.buffer_y8,
-                    w,
-                    h,
-                    x + 22,
-                    y_rodape + 52,
-                    linha1,
-                    3,
-                    0x00,
-                );
-            } else {
-                desenhar_texto_utf8_y8(
-                    &mut self.buffer_y8,
-                    w,
-                    h,
-                    x + 22,
-                    y_rodape + 32,
-                    linha1,
-                    3,
-                    0x00,
-                );
-                desenhar_texto_utf8_y8(
-                    &mut self.buffer_y8,
-                    w,
-                    h,
-                    x + 22,
-                    y_rodape + 80,
-                    linha2,
-                    2,
-                    0x44,
-                );
-            }
+        let larg_btn = (w - 24) / botoes.len();
+        for (i, (linha1, linha2, destaque)) in botoes.iter().enumerate() {
+            let x = 12 + i * larg_btn;
+            desenhar_pilula_y8(
+                &mut self.buffer_y8,
+                w,
+                h,
+                x + 5,
+                y_rodape + 20,
+                larg_btn - 10,
+                104,
+                *destaque,
+                linha1,
+                linha2,
+            );
         }
 
         if self.config_ui.modo_escuro {
@@ -576,6 +639,16 @@ impl EstadoShellFb {
     }
 
     pub fn decodificar_toque_com_duracao(&self, x: i32, y: i32, duracao_ms: u64) -> AcaoShell {
+        if self.modo_seletor_boot {
+            if y >= 220 && y < 780 {
+                // Metade superior -> Interface Otimizada (Rust OS)
+                return AcaoShell::Nenhuma; // tratado em processar_seletor_boot
+            }
+            if y >= 780 {
+                return AcaoShell::VoltarAmazon;
+            }
+            return AcaoShell::Nenhuma;
+        }
         if self.bloqueio_ui.ativo {
             return AcaoShell::ToqueBloqueio(x, y);
         }
@@ -663,16 +736,27 @@ impl EstadoShellFb {
                     _ => {}
                 },
                 EV_SW => {
-                    // Sensor magnético da capa (SW_LID = 1 -> capa fechada -> Deep Sleep)
                     if ev.codigo == SW_LID && ev.valor == 1 {
                         acao_final = AcaoShell::EntrarRepouso;
                     }
                 }
                 EV_KEY => {
                     if ev.codigo == KEY_POWER {
+                        // Ignora eventos residuais de KEY_POWER durante a janela pós-resume
+                        // e deduplica event0 (snvs-powerkey) + event1 (bd71827-power).
+                        if ev.timestamp_ms < self.ignorar_power_ate_ms {
+                            continue;
+                        }
                         if ev.valor == 1 {
-                            self.power_press_ms = Some(ev.timestamp_ms);
+                            if self.power_press_ms.is_none() {
+                                self.power_press_ms = Some(ev.timestamp_ms);
+                            }
                         } else if ev.valor == 0 {
+                            if ev.timestamp_ms.saturating_sub(self.ultimo_power_ms) < 800 {
+                                self.power_press_ms = None;
+                                continue;
+                            }
+                            self.ultimo_power_ms = ev.timestamp_ms;
                             let dur = self
                                 .power_press_ms
                                 .take()
@@ -881,7 +965,7 @@ impl EstadoShellFb {
                             self.estado_bib.salvar_atomico();
                         }
                         self.atualizar_lista_visivel();
-                        self.config_ui.status_msg = format!("Ordem: {}.", self.estado_bib.ordenacao.rotulo());
+                        self.config_ui.status_msg = format!("Ordem: {}.", self.estado_bib.ordenacao.rotulo_completo());
                         self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
                     }
                     ResultadoConfig::ReindexarBiblioteca => {
@@ -962,13 +1046,19 @@ impl EstadoShellFb {
                         .as_deref()
                         .and_then(|nome| self.cache_capas_ram.get(&fnv1a64(nome)))
                         .map(Vec::as_slice);
-                    entrar_repouso_profundo_hardware(
+                    entrar_repouso_nativo_pw4(
                         fb,
                         &mut self.buffer_y8,
                         self.largura,
                         self.altura,
                         capa_atual,
                     );
+                    self.resetar_estado_entrada_pos_resume();
+                    self.modo_config_aberto = false;
+                    self.modo_wifi_aberto = false;
+                    self.painel_brilho_aberto = false;
+                    self.menu_livro_longo = None;
+                    self.acordou_de_repouso = true;
                     self.bloqueio_ui = EstadoBloqueioUi::detectar();
                 }
                 self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
@@ -986,6 +1076,17 @@ impl EstadoShellFb {
             }
             AcaoShell::AbrirLivro(caminho) => {
                 if let Some(nome) = caminho.file_name().and_then(|n| n.to_str()) {
+                    // Se já temos última página registrada, garante que o .sdr do KOReader abrirá nela
+                    if !modo_simulacao {
+                        if let Some(pag) = self
+                            .estado_bib
+                            .livros
+                            .get(nome)
+                            .and_then(|m| m.ultima_pagina)
+                        {
+                            sincronizar_ultima_pagina_no_sdr(&self.diretorio_livros, nome, pag);
+                        }
+                    }
                     self.estado_bib.registrar_abertura(nome);
                     if !modo_simulacao {
                         self.estado_bib.salvar_atomico();
@@ -993,9 +1094,21 @@ impl EstadoShellFb {
                 }
                 if !modo_simulacao {
                     abrir_livro_koreader(&caminho);
+                    // Garante flush imediato no FAT32 (/mnt/us) para nunca perder a última página salva
+                    let _ = Command::new("sync")
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
                     if let Some(nome) = caminho.file_name().and_then(|n| n.to_str()) {
                         if let Some(pct) = ler_progresso_koreader(&self.diretorio_livros, nome) {
                             self.progresso_cache.insert(nome.to_string(), pct);
+                        }
+                        if let Some((pag, tot)) =
+                            ler_ultima_pagina_koreader(&self.diretorio_livros, nome)
+                        {
+                            self.estado_bib.registrar_ultima_pagina(nome, pag, tot);
+                            self.estado_bib.salvar_atomico();
                         }
                     }
                 }
@@ -1014,6 +1127,38 @@ impl EstadoShellFb {
         let rect = MxcfbRect::tela_inteira(self.largura as u32, self.altura as u32);
         fb.apresentar_regiao_y8(&self.buffer_y8, rect, modo, false)?;
         Ok(())
+    }
+
+    /// Chamado quando `com.lab126.powerd` emite `goingToScreenSaver`:
+    /// desenha o protetor de tela (capa 3x do último livro ou aviso Aero) no framebuffer.
+    pub fn desenhar_protetor_tela_repouso(&mut self, fb: &mut DispositivoEpdcFb) {
+        let capa_atual = self
+            .estado_bib
+            .ultimo_livro
+            .as_deref()
+            .and_then(|nome| self.cache_capas_ram.get(&fnv1a64(nome)))
+            .map(Vec::as_slice);
+        desenhar_tela_repouso_no_buffer(
+            fb,
+            &mut self.buffer_y8,
+            self.largura,
+            self.altura,
+            capa_atual,
+        );
+    }
+
+    /// Chamado quando `com.lab126.powerd` emite `outOfScreenSaver`:
+    /// garante `/proc/touch` destravado, zera estado transitório de toque, ativa a Tela de Senha
+    /// e redesenha a tela completa em GC16.
+    pub fn acordar_de_repouso(&mut self, fb: &mut DispositivoEpdcFb) -> Result<(), String> {
+        garantir_touch_destravado();
+        self.resetar_estado_entrada_pos_resume();
+        self.modo_config_aberto = false;
+        self.modo_wifi_aberto = false;
+        self.painel_brilho_aberto = false;
+        self.menu_livro_longo = None;
+        self.bloqueio_ui = EstadoBloqueioUi::detectar();
+        self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
     }
 }
 
@@ -1115,6 +1260,9 @@ fn aplicar_timeout_tela_powerd(min: u32) {
     let segs = min.saturating_mul(60).to_string();
     let _ = Command::new("/usr/bin/lipc-set-prop")
         .args(["com.lab126.powerd", "screenSaverTimeout", &segs])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 
@@ -1186,8 +1334,21 @@ pub fn capa_magnetica_fechada() -> bool {
     false
 }
 
-/// Reutiliza `buffer_y8` pré-alocado (zero alocação heap de 1,52 MB ao entrar em repouso).
-fn entrar_repouso_profundo_hardware(
+/// Garante que o driver `goodix-ts` (`/proc/touch`) está fisicamente ligado e destravado
+/// (`GTP power on` -> `Guitar reset` -> `GTP wakeup sleep` -> `Esd started`).
+pub fn garantir_touch_destravado() {
+    let _ = fs::write("/proc/touch", b"unlock\n");
+}
+
+/// Suspensão profunda nativa validada no silício do Kindle Paperwhite 4 (`rex`):
+/// 1. Apaga luz de fundo e exibe protetor de tela (Display Cover 3x ou cartão Aero);
+/// 2. Trava/desliga o controlador capacitivo `goodix-ts` via `/proc/touch = lock`;
+/// 3. Entra em `PM_SUSPEND_MEM` (`/sys/power/state = mem`) e mantém dormindo enquanto
+///    a capa magnética (`rex_hall`) permanecer fechada;
+/// 4. Ao acordar (capa aberta ou botão Power), envia `/proc/touch = unlock` que religa
+///    fisicamente o `goodix-ts` (`GTP power on` + `Guitar reset` + `Esd started`),
+///    aguarda 360 ms para estabilização I2C e restaura o brilho.
+fn entrar_repouso_nativo_pw4(
     fb: &mut DispositivoEpdcFb,
     tela_repouso: &mut [u8],
     w: usize,
@@ -1197,7 +1358,60 @@ fn entrar_repouso_profundo_hardware(
     let (brilho_ant, _) = ler_brilho_atual();
     definir_brilho_absoluto(0);
 
-    // Protetor de Tela: Display Cover (capa 3x do ultimo livro lido) ou quadro limpo de repouso
+    desenhar_tela_repouso_no_buffer(fb, tela_repouso, w, h, capa_kcov);
+
+    // Desliga fisicamente o controlador goodix-ts antes de suspender
+    let _ = fs::write("/proc/touch", b"lock\n");
+    std::thread::sleep(std::time::Duration::from_millis(80));
+
+    // Loop de suspensão profunda (PM_SUSPEND_MEM):
+    // acorda por interrupção de hardware em snvs-powerkey ou rex_hall (ambos wakeup=enabled).
+    let mut tentativas_ebusy = 0u32;
+    loop {
+        let dormiu = match OpenOptions::new().write(true).open("/sys/power/state") {
+            Ok(mut f) => f.write_all(b"mem\n").is_ok(),
+            Err(_) => false,
+        };
+        if !dormiu {
+            tentativas_ebusy += 1;
+            if tentativas_ebusy >= 20 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if !capa_magnetica_fechada() && tentativas_ebusy >= 4 {
+                break;
+            }
+            continue;
+        }
+        // Saiu de PM_SUSPEND_MEM: se a capa magnética continuar fechada, volta a dormir imediatamente
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        if capa_magnetica_fechada() {
+            tentativas_ebusy = 0;
+            continue;
+        }
+        break;
+    }
+
+    // PASSO CRÍTICO NO KINDLE PW4:
+    // Força `lock` -> `unlock` em `/proc/touch` para garantir que o driver `gtp` execute
+    // `GTP power on` + `Guitar reset` + `GTP wakeup sleep` + `Esd started` (~293 ms no dmesg).
+    let _ = fs::write("/proc/touch", b"unlock\n");
+    std::thread::sleep(std::time::Duration::from_millis(380));
+
+    if brilho_ant > 0 {
+        definir_brilho_absoluto(brilho_ant);
+    }
+}
+
+/// Reutiliza `buffer_y8` pré-alocado para desenhar o protetor de tela (Display Cover 3x ou cartão Aero).
+fn desenhar_tela_repouso_no_buffer(
+    fb: &mut DispositivoEpdcFb,
+    tela_repouso: &mut [u8],
+    w: usize,
+    h: usize,
+    capa_kcov: Option<&[u8]>,
+) {
+    // Protetor de Tela: Display Cover (capa 3x do ultimo livro lido) ou quadro Aero de repouso
     tela_repouso.fill(0xFF);
     let mut mostrou_capa = false;
     if let Some(bytes) = capa_kcov {
@@ -1228,21 +1442,45 @@ fn entrar_repouso_profundo_hardware(
                         }
                     }
                 }
-                desenhar_texto_utf8_y8(tela_repouso, w, h, 260, h - 68, "Em repouso - Abra a capa ou aperte Power", 2, 0x33);
+                desenhar_texto_centralizado_y8(
+                    tela_repouso,
+                    w,
+                    h,
+                    40,
+                    h - 82,
+                    w - 80,
+                    48,
+                    "Em repouso - Abra a capa ou aperte Power",
+                    2,
+                    0x33,
+                );
                 mostrou_capa = true;
             }
         }
     }
     if !mostrou_capa {
-        preencher_retangulo_y8(tela_repouso, w, h, 80, h / 2 - 110, w - 160, 220, 0x00);
-        preencher_retangulo_y8(tela_repouso, w, h, 86, h / 2 - 104, w - 172, 208, 0xFF);
-        desenhar_texto_utf8_y8(tela_repouso, w, h, 240, h / 2 - 50, "KINDLE EM REPOUSO", 3, 0x00);
-        desenhar_texto_utf8_y8(
+        desenhar_degrade_arredondado_y8(tela_repouso, w, h, 0, 0, w, h, 0, 0xFA, 0xE6);
+        desenhar_cartao_aero_y8(tela_repouso, w, h, 80, h / 2 - 120, w - 160, 240, 28, 0xFF, 0xEC, 0x22);
+        desenhar_texto_centralizado_y8(
             tela_repouso,
             w,
             h,
-            150,
-            h / 2 + 20,
+            100,
+            h / 2 - 80,
+            w - 200,
+            60,
+            "KINDLE EM REPOUSO",
+            3,
+            0x00,
+        );
+        desenhar_texto_centralizado_y8(
+            tela_repouso,
+            w,
+            h,
+            100,
+            h / 2 + 10,
+            w - 200,
+            50,
             "Abra a capa ou aperte Power para acordar",
             2,
             0x33,
@@ -1255,17 +1493,64 @@ fn entrar_repouso_profundo_hardware(
         ModoWaveformEpdc::Gc16PaginaCompleta,
         true,
     );
+}
 
-    let _ = Command::new("/usr/bin/lipc-set-prop")
-        .args(["com.lab126.powerd", "preventScreenSaver", "0"])
-        .status();
-    if let Ok(mut f) = OpenOptions::new().write(true).open("/sys/power/state") {
-        let _ = f.write_all(b"mem\n");
-    }
+/// Tela inicial moderna Aero de escolha exclusiva ao ligar/reiniciar o Kindle.
+pub fn desenhar_tela_seletor_boot(buf: &mut [u8], w: usize, h: usize) {
+    desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xFA, 0xE2);
+    desenhar_cartao_aero_y8(buf, w, h, 24, 24, w - 48, 140, 26, 0x36, 0x0E, 0x00);
+    desenhar_texto_centralizado_y8(buf, w, h, 36, 38, w - 72, 48, "KINDLE PW4 - ESCOLHA A INTERFACE", 3, 0xFF);
+    desenhar_texto_centralizado_y8(
+        buf,
+        w,
+        h,
+        36,
+        98,
+        w - 72,
+        40,
+        "Apenas a interface selecionada sera carregada",
+        2,
+        0xDD,
+    );
 
-    if brilho_ant > 0 {
-        definir_brilho_absoluto(brilho_ant);
-    }
+    let m = 64;
+    let cw = w - m * 2;
+    // Cartão 1 (Destaque Aero escuro -> Rust OS)
+    desenhar_cartao_aero_y8(buf, w, h, m, 224, cw, 500, 28, 0x34, 0x12, 0x00);
+    desenhar_texto_centralizado_y8(buf, w, h, m + 20, 296, cw - 40, 60, "1. INTERFACE OTIMIZADA", 4, 0xFF);
+    desenhar_texto_centralizado_y8(buf, w, h, m + 20, 380, cw - 40, 48, "(KINDLE RUST OS)", 3, 0xE0);
+    desenhar_texto_centralizado_y8(
+        buf,
+        w,
+        h,
+        m + 24,
+        468,
+        cw - 48,
+        40,
+        "Ultra-rapida | Maxima bateria | Encerra Amazon",
+        2,
+        0xDD,
+    );
+    desenhar_retangulo_arredondado_y8(buf, w, h, m + 180, 576, cw - 360, 78, 39, 0xFF);
+    desenhar_texto_centralizado_y8(buf, w, h, m + 180, 576, cw - 360, 78, "ENTRAR NO RUST OS", 2, 0x00);
+
+    // Cartão 2 (Aero claro -> Amazon)
+    desenhar_cartao_aero_y8(buf, w, h, m, 800, cw, 500, 28, 0xFF, 0xE6, 0x33);
+    desenhar_texto_centralizado_y8(buf, w, h, m + 20, 880, cw - 40, 60, "2. INTERFACE AMAZON", 4, 0x00);
+    desenhar_texto_centralizado_y8(buf, w, h, m + 20, 964, cw - 40, 48, "(PADRAO DE FABRICA)", 3, 0x33);
+    desenhar_texto_centralizado_y8(
+        buf,
+        w,
+        h,
+        m + 24,
+        1052,
+        cw - 48,
+        40,
+        "Encerra a interface Rust e carrega a Amazon",
+        2,
+        0x44,
+    );
+    desenhar_pilula_y8(buf, w, h, m + 180, 1156, cw - 360, 78, false, "ENTRAR NA AMAZON", "");
 }
 
 /// Inversão vetorizada de 16 em 16 bytes (permite auto-vetorização ARM NEON `vmvn.i8 q0, q0`).
@@ -1289,7 +1574,13 @@ fn ler_hora_atual_hhmm() -> String {
         libc::time(&mut t);
         let mut tm: libc::tm = std::mem::zeroed();
         if !libc::localtime_r(&t, &mut tm).is_null() {
-            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+            // Se o sistema estiver em UTC (gmtoff == 0), aplica BRT (UTC-3)
+            let hora = if tm.tm_gmtoff == 0 {
+                (tm.tm_hour + 24 - 3) % 24
+            } else {
+                tm.tm_hour
+            };
+            return format!("{:02}:{:02}", hora, tm.tm_min);
         }
     }
     "--:--".to_string()
@@ -1298,11 +1589,18 @@ fn ler_hora_atual_hhmm() -> String {
 fn abrir_livro_koreader(caminho: &Path) {
     let ko_dir = Path::new("/mnt/us/koreader");
     if ko_dir.join("reader.lua").exists() {
+        // Evita o pop-up "O script de inicializacao do KOReader foi atualizado":
+        // sincroniza /var/tmp/koreader.sh com o script atual e remove update_once.marker.
+        let _ = fs::remove_file(ko_dir.join("update_once.marker"));
+        let _ = fs::copy(ko_dir.join("koreader.sh"), "/var/tmp/koreader.sh");
         let _ = Command::new("./reader.lua")
             .arg(caminho)
             .current_dir(ko_dir)
             .env("KOREADER_DIR", "/mnt/us/koreader")
             .env("LC_ALL", "en_US.UTF-8")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
     }
 }

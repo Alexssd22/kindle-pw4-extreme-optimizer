@@ -9,10 +9,14 @@
 //! 6. Suspender Tela (Deep Sleep) / Reiniciar Kindle;
 //! 7. Voltar para Interface Original da Amazon.
 
-use crate::tipografia::{desenhar_texto_utf8_y8, preencher_retangulo_y8};
+use crate::tipografia::desenhar_texto_utf8_y8;
+use crate::ui_moderna::{
+    desenhar_cartao_aero_y8, desenhar_degrade_arredondado_y8, desenhar_pilula_y8,
+    desenhar_texto_centralizado_y8, desenhar_texto_limitado_y8, desenhar_toggle_aero_y8,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const FLAG_MODO_ESCURO: &str = "/var/local/kindle-controle/modo_escuro.flag";
 const FLAG_SENHA_AMAZON: &str = "/var/local/system/userpasswdenabled";
@@ -119,9 +123,10 @@ impl EstadoConfigUi {
         ordem_rotulo: &str,
         eh_grade: bool,
     ) {
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 112, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 18, "CONFIGURACOES (KINDLE RUST OS)", 3, 0xFF);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 68, &self.status_msg, 2, 0xFF);
+        desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xF8, 0xE6);
+        desenhar_cartao_aero_y8(buf, w, h, 18, 10, w - 36, 102, 22, 0x36, 0x10, 0x00);
+        desenhar_texto_limitado_y8(buf, w, h, 42, 24, w - 84, "CONFIGURACOES (RUST OS)", 3, 0xFF);
+        desenhar_texto_limitado_y8(buf, w, h, 42, 68, w - 84, &self.status_msg, 2, 0xE0);
 
         let remoto_on = controle_remoto_ativo();
         let ip = if remoto_on {
@@ -133,129 +138,138 @@ impl EstadoConfigUi {
 
         let itens = [
             (
-                format!(
-                    "1. Modo Escuro: {}  |  Economia Extrema: {}",
-                    if self.modo_escuro { "ON" } else { "OFF" },
-                    if economia_extrema { "ON" } else { "OFF" }
-                ),
-                "Esquerda: Modo Escuro | Direita: Economia Extrema (Aviao + 5m)".to_string(),
+                "1. Modo Escuro | Economia Extrema".to_string(),
+                "Esq: Modo Escuro | Dir: Economia (Aviao+5m)".to_string(),
+                Some(self.modo_escuro || economia_extrema),
             ),
             (
                 format!(
-                    "2. Biblioteca: {} | Ordem: {}",
+                    "2. Visao: {} | Ordem: {}",
                     if eh_grade { "Grade 3x3" } else { "Lista" },
                     ordem_rotulo
                 ),
-                "Esquerda: Alternar Grade/Lista | Direita: Mudar Ordenacao".to_string(),
+                "Esq: Grade/Lista | Dir: Mudar Ordenacao".to_string(),
+                None,
             ),
             (
-                format!("3. Tempo de Tela: {}m  |  Atualizar Biblioteca", timeout_min),
-                "Esquerda: Ciclar 5/10/15/30/60m | Direita: Reindexar livros".to_string(),
+                format!("3. Tela: {}m | Atualizar Biblioteca", timeout_min),
+                "Esq: 5/10/15/30/60m | Dir: Reindexar livros".to_string(),
+                None,
             ),
             (
-                format!("4. Controle Remoto: {} ({})", if remoto_on { "ON" } else { "OFF" }, ip),
-                "Liga/desliga KRPC sob demanda (mantenha OFF fora de uso)".to_string(),
+                format!("4. Controle Remoto ({})", ip),
+                "Liga/desliga KRPC (mantenha OFF fora de uso)".to_string(),
+                Some(remoto_on),
             ),
             (
-                format!("5. Senha: {}  |  Destaques e Notas", if senha_ativa { "ATIVA" } else { "INATIVA" }),
-                "Esquerda: Alterar Senha | Direita: Ler My Clippings.txt".to_string(),
+                format!("5. Senha: {} | Destaques", if senha_ativa { "ATIVA" } else { "INATIVA" }),
+                "Esq: Alterar Senha | Dir: Ler My Clippings".to_string(),
+                Some(senha_ativa),
             ),
             (
-                "6. Sobre o Dispositivo  |  Suspender / Reiniciar".to_string(),
-                "Esquerda: Bateria/RAM/IP | Meio: Suspender | Direita: Reiniciar".to_string(),
+                "6. Sobre | Suspender | Reiniciar".to_string(),
+                "Esq: Bateria/RAM | Meio: Suspender | Dir: Reiniciar".to_string(),
+                None,
             ),
             (
-                "7. Voltar para Interface Original da Amazon".to_string(),
-                "Restaura tela inicial, colecoes e ajustes padrao da Amazon".to_string(),
+                "7. Voltar para Interface da Amazon".to_string(),
+                "Restaura a tela inicial padrao da Amazon".to_string(),
+                None,
             ),
         ];
 
         let y0 = 128;
         let alt = 166;
-        for (i, (tit, sub)) in itens.iter().enumerate() {
+        for (i, (tit, sub, toggle)) in itens.iter().enumerate() {
             let y = y0 + i * alt;
-            if i > 0 {
-                preencher_retangulo_y8(buf, w, h, 24, y, w - 48, 2, 0x99);
+            let card_h = alt - 18;
+            desenhar_cartao_aero_y8(buf, w, h, 24, y + 8, w - 48, card_h, 20, 0xFF, 0xEE, 0x44);
+            let max_txt_w = if toggle.is_some() {
+                w.saturating_sub(212)
+            } else {
+                w.saturating_sub(92)
+            };
+            desenhar_texto_limitado_y8(buf, w, h, 46, y + 38, max_txt_w, tit, 2, 0x00);
+            desenhar_texto_limitado_y8(buf, w, h, 46, y + 86, max_txt_w, sub, 2, 0x55);
+            if let Some(ativo) = toggle {
+                // Centralizado verticalmente dentro do cartão (card_h = 148, toggle = 46 -> offset 51)
+                desenhar_toggle_aero_y8(buf, w, h, w - 154, y + 8 + (card_h - 46) / 2, *ativo);
             }
-            desenhar_texto_utf8_y8(buf, w, h, 32, y + 32, tit, 2, 0x00);
-            desenhar_texto_utf8_y8(buf, w, h, 32, y + 86, sub, 2, 0x55);
         }
 
         let y_rod = h.saturating_sub(132);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 310, y_rod + 48, "< VOLTAR PARA BIBLIOTECA", 3, 0x00);
+        desenhar_pilula_y8(buf, w, h, 180, y_rod + 22, w - 360, 86, true, "< VOLTAR PARA BIBLIOTECA", "");
     }
 
     fn desenhar_notas(&self, buf: &mut [u8], w: usize, h: usize) {
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 112, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 20, "DESTAQUES E NOTAS (MY CLIPPINGS)", 3, 0xFF);
+        desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xF8, 0xE6);
+        desenhar_cartao_aero_y8(buf, w, h, 18, 10, w - 36, 102, 22, 0x36, 0x10, 0x00);
+        desenhar_texto_utf8_y8(buf, w, h, 42, 24, "DESTAQUES E NOTAS (CLIPPINGS)", 3, 0xFF);
         let por_pag = 7usize;
         let total_pags = self.notas.len().div_ceil(por_pag).max(1);
         let sub = format!("{} marcacoes | Pagina {}/{}", self.notas.len(), self.pag_notas + 1, total_pags);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 68, &sub, 2, 0xFF);
+        desenhar_texto_utf8_y8(buf, w, h, 42, 68, &sub, 2, 0xE0);
 
         let ini = self.pag_notas * por_pag;
         let fim = (ini + por_pag).min(self.notas.len());
         for (slot, idx) in (ini..fim).enumerate() {
             let y = 132 + slot * 164;
-            if slot > 0 {
-                preencher_retangulo_y8(buf, w, h, 24, y, w - 48, 2, 0xAA);
-            }
+            desenhar_cartao_aero_y8(buf, w, h, 24, y + 6, w - 48, 148, 18, 0xFF, 0xEE, 0x55);
             let txt = &self.notas[idx];
-            let l1: String = txt.chars().take(64).collect();
-            let l2: String = txt.chars().skip(64).take(64).collect();
-            desenhar_texto_utf8_y8(buf, w, h, 28, y + 24, &l1, 2, 0x00);
+            let l1: String = txt.chars().take(60).collect();
+            let l2: String = txt.chars().skip(60).take(60).collect();
+            desenhar_texto_utf8_y8(buf, w, h, 42, y + 30, &l1, 2, 0x00);
             if !l2.is_empty() {
-                desenhar_texto_utf8_y8(buf, w, h, 28, y + 74, &l2, 2, 0x33);
+                desenhar_texto_utf8_y8(buf, w, h, 42, y + 78, &l2, 2, 0x33);
             }
         }
 
         let y_rod = h.saturating_sub(132);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
-        let bw = w / 3;
-        preencher_retangulo_y8(buf, w, h, bw, y_rod + 14, 2, 104, 0x00);
-        preencher_retangulo_y8(buf, w, h, bw * 2, y_rod + 14, 2, 104, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 80, y_rod + 50, "< Ant", 3, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, bw + 80, y_rod + 50, "Prox >", 3, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, bw * 2 + 70, y_rod + 50, "Voltar", 3, 0x00);
+        let bw = (w - 48) / 3;
+        desenhar_pilula_y8(buf, w, h, 24, y_rod + 22, bw - 12, 86, false, "< Ant", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw + 6, y_rod + 22, bw - 12, 86, false, "Prox >", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw * 2 + 12, y_rod + 22, bw - 12, 86, true, "Voltar", "");
     }
 
     fn desenhar_sobre(&self, buf: &mut [u8], w: usize, h: usize) {
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 116, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 20, "SOBRE O DISPOSITIVO", 3, 0xFF);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 70, "Telemetria direta do hardware em tempo real", 2, 0xFF);
+        desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xF8, 0xE6);
+        desenhar_cartao_aero_y8(buf, w, h, 18, 10, w - 36, 102, 22, 0x36, 0x10, 0x00);
+        desenhar_texto_utf8_y8(buf, w, h, 42, 24, "SOBRE O DISPOSITIVO", 3, 0xFF);
+        desenhar_texto_utf8_y8(buf, w, h, 42, 68, "Telemetria direta do hardware em tempo real", 2, 0xE0);
 
+        desenhar_cartao_aero_y8(buf, w, h, 28, 144, w - 56, 620, 24, 0xFF, 0xEE, 0x44);
         let info = coletar_info_dispositivo();
         for (i, linha) in info.iter().enumerate() {
-            desenhar_texto_utf8_y8(buf, w, h, 36, 160 + i * 68, linha, 2, 0x00);
+            desenhar_texto_utf8_y8(buf, w, h, 52, 184 + i * 74, linha, 2, 0x00);
         }
 
         let y_rod = h.saturating_sub(132);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 340, y_rod + 48, "< VOLTAR CONFIGURACOES", 3, 0x00);
+        desenhar_pilula_y8(buf, w, h, 180, y_rod + 22, w - 360, 86, true, "< VOLTAR CONFIGURACOES", "");
     }
 
     fn desenhar_confirmar_reinicio(&self, buf: &mut [u8], w: usize, h: usize) {
-        preencher_retangulo_y8(buf, w, h, 0, 0, w, 128, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 28, "REINICIAR O KINDLE?", 3, 0xFF);
-        desenhar_texto_utf8_y8(buf, w, h, 28, 80, "Nenhum arquivo sera apagado.", 2, 0xFF);
-        desenhar_texto_utf8_y8(
+        desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xF8, 0xE6);
+        desenhar_cartao_aero_y8(buf, w, h, 20, 16, w - 40, 118, 22, 0x36, 0x10, 0x00);
+        desenhar_texto_utf8_y8(buf, w, h, 46, 36, "REINICIAR O KINDLE?", 3, 0xFF);
+        desenhar_texto_utf8_y8(buf, w, h, 46, 84, "Nenhum arquivo sera apagado.", 2, 0xE0);
+        desenhar_cartao_aero_y8(buf, w, h, 44, 340, w - 88, 220, 24, 0xFF, 0xEE, 0x44);
+        desenhar_texto_centralizado_y8(
             buf,
             w,
             h,
-            60,
-            420,
-            "Toque em CONFIRMAR para reiniciar o aparelho agora.",
+            56,
+            340,
+            w - 112,
+            220,
+            "Toque em REINICIAR para reiniciar o aparelho agora.",
             2,
             0x00,
         );
 
         let y_rod = h.saturating_sub(148);
-        preencher_retangulo_y8(buf, w, h, 0, y_rod, w, 4, 0x00);
-        let bw = w / 2;
-        preencher_retangulo_y8(buf, w, h, bw, y_rod + 14, 2, 118, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, 140, y_rod + 56, "CANCELAR", 3, 0x00);
-        desenhar_texto_utf8_y8(buf, w, h, bw + 110, y_rod + 56, "REINICIAR", 3, 0x00);
+        let bw = (w - 48) / 2;
+        desenhar_pilula_y8(buf, w, h, 24, y_rod + 26, bw - 12, 92, false, "CANCELAR", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw + 12, y_rod + 26, bw - 12, 92, true, "REINICIAR", "");
     }
 
     pub fn processar_toque(
@@ -349,13 +363,15 @@ impl EstadoConfigUi {
                         3 => {
                             if !modo_simulacao {
                                 alternar_controle_remoto();
+                                std::thread::sleep(std::time::Duration::from_millis(350));
                             }
                             self.status_msg = if controle_remoto_ativo() {
                                 "Controle a Distancia LIGADO.".to_string()
                             } else {
                                 "Controle a Distancia DESLIGADO (0% CPU).".to_string()
                             };
-                            ResultadoConfig::RedesenharDu
+                            // GC16 completo apaga qualquer banner eips emitido pelo daemon
+                            ResultadoConfig::RedesenharGc16
                         }
                         4 => {
                             if x < metade {
@@ -431,12 +447,25 @@ pub fn controle_remoto_ativo() -> bool {
 pub fn alternar_controle_remoto() {
     let bin = "/var/local/kindle-controle/bin/kindle-remoted";
     if controle_remoto_ativo() {
-        let _ = Command::new(bin).arg("parar").status();
+        let _ = Command::new(bin)
+            .arg("parar")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     } else {
         let _ = Command::new("/usr/bin/lipc-set-prop")
             .args(["com.lab126.cmd", "wirelessEnable", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .status();
-        let _ = Command::new(bin).arg("iniciar").status();
+        let _ = Command::new(bin)
+            .arg("iniciar")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
 }
 
