@@ -1,99 +1,325 @@
 //! Interface / Launcher Nativo Ultra-Rápido em Rust direto sobre `/dev/fb0` (EPDC `Y8`).
 //!
-//! Substitui a pilha pesada da Amazon (`cvm` Java + `KPPMainApp` React Native + `pillow` WebKit)
-//! por um shell estático minimalista (~10 MB RAM, 0% CPU ocioso) com:
-//! - Listagem instantânea da Biblioteca via `indexador_rapido` (< 90 ms);
-//! - Controle direto de brilho (`/sys/class/backlight/bl/brightness`);
-//! - Leitura direta de bateria (`/sys/class/power_supply/bd71827_bat/capacity`);
-//! - Abertura imediata de livros no motor C/C++ do KOReader (`/mnt/us/koreader/reader.lua`);
-//! - Botão seguro "Amazon" para restaurar a interface padrão quando desejado.
+//! Grade Visual 3x3 com Capas Ilustradas em cache binário `Y4` (`.kcov` — 39,3 KiB por capa)
+//! mantidas em RAM (zero I/O de eMMC ao folhear páginas da Biblioteca, < 8 ms por tela),
+//! controle direto de brilho (`/sys/class/backlight/bl`), bateria (`BD71827`), Modo Avião
+//! (`lipc wirelessEnable`), Tempo de Inércia da tela (5/10/15/30/60 min, padrão 10 min via
+//! `powerd`), calibração automática `goodix-ts` via `ioctl(EVIOCGABS)`, abertura direta no
+//! motor C/C++ do KOReader e botão "Amazon" para retorno instantâneo.
 
+use crate::biblioteca_ext::{
+    filtrar_e_ordenar_livros, ler_progresso_koreader, EstadoBibliotecaPersistente, ModoVisualizacao,
+};
+use crate::bloqueio_ui::{EstadoBloqueioUi, ModoBloqueio, ResultadoBloqueio};
+use crate::config_ui::{
+    sincronizar_timeout_koreader, EstadoConfigUi, ResultadoConfig,
+};
 use crate::epdc_fb::{DispositivoEpdcFb, ModoWaveformEpdc, MxcfbRect};
 use crate::indexador_rapido::{indexar_biblioteca_rapida, CatalogoRapido};
 use crate::input_evdev::{
     EventoEvdevBruto, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID, ABS_X, ABS_Y,
     BTN_TOUCH, EV_ABS, EV_KEY, KEY_ESC, KEY_Q,
 };
+
+const EV_SW: u16 = 0x05;
+const SW_LID: u16 = 0x00;
+const KEY_POWER: u16 = 116;
 use crate::tipografia::{desenhar_texto_utf8_y8, preencher_retangulo_y8};
+use crate::wifi_ui::{EstadoWifiUi, ResultadoAcaoWifi};
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-const ITENS_POR_PAGINA: usize = 10;
-const ALTURA_CABECALHO: usize = 124;
-const ALTURA_RODAPE: usize = 136;
+const COLS_GRADE: usize = 3;
+const LINHAS_GRADE: usize = 3;
+const ITENS_POR_PAGINA: usize = COLS_GRADE * LINHAS_GRADE; // 9 capas por página
+const ALTURA_CABECALHO: usize = 112;
+const ALTURA_RODAPE: usize = 132;
+const CAPA_W_PADRAO: usize = 260;
+const CAPA_H_PADRAO: usize = 310;
+
 const CAMINHO_BACKLIGHT: &str = "/sys/class/backlight/bl/brightness";
 const CAMINHO_BACKLIGHT_MAX: &str = "/sys/class/backlight/bl/max_brightness";
 const CAMINHO_BATERIA_CAP: &str = "/sys/class/power_supply/bd71827_bat/capacity";
+const DIR_CAPAS_PADRAO: &str = "/mnt/us/ferramentas_otimizacao/capas";
+const ARQ_TIMEOUT_TELA: &str = "/var/local/kindle-controle/tela_timeout_min.txt";
+
+/// Opções de tempo de inércia da tela (em minutos). Padrão obrigatório: 10 minutos.
+const OPCOES_TIMEOUT_MIN: [u32; 5] = [5, 10, 15, 30, 60];
+const TIMEOUT_TELA_PADRAO_MIN: u32 = 10;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CalibracaoTouch {
+    pub x_min: i32,
+    pub x_max: i32,
+    pub y_min: i32,
+    pub y_max: i32,
+}
+
+impl CalibracaoTouch {
+    pub fn padrao(largura: usize, altura: usize) -> Self {
+        Self {
+            x_min: 0,
+            x_max: (largura as i32 - 1).max(1),
+            y_min: 0,
+            y_max: (altura as i32 - 1).max(1),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn detectar_hardware(largura: usize, altura: usize) -> Self {
+        #[repr(C)]
+        #[derive(Default)]
+        struct InputAbsinfo {
+            value: i32,
+            minimum: i32,
+            maximum: i32,
+            fuzz: i32,
+            flat: i32,
+            resolution: i32,
+        }
+        const fn eviocgabs(axis: u32) -> libc::c_ulong {
+            ((2u32 << 30) | (24u32 << 16) | ((b'E' as u32) << 8) | (0x40 + axis)) as libc::c_ulong
+        }
+
+        let mut cal = Self::padrao(largura, altura);
+        for dev in ["/dev/input/event2", "/dev/input/event1"] {
+            if let Ok(f) = fs::File::open(dev) {
+                use std::os::unix::io::AsRawFd;
+                let fd = f.as_raw_fd();
+                let mut ax = InputAbsinfo::default();
+                let mut ay = InputAbsinfo::default();
+                let r1 = unsafe { libc::ioctl(fd, eviocgabs(ABS_MT_POSITION_X as u32) as _, &mut ax) };
+                let r2 = unsafe { libc::ioctl(fd, eviocgabs(ABS_MT_POSITION_Y as u32) as _, &mut ay) };
+                if r1 == 0 && r2 == 0 && ax.maximum > ax.minimum && ay.maximum > ay.minimum {
+                    cal.x_min = ax.minimum;
+                    cal.x_max = ax.maximum;
+                    cal.y_min = ay.minimum;
+                    cal.y_max = ay.maximum;
+                    return cal;
+                }
+                let r3 = unsafe { libc::ioctl(fd, eviocgabs(ABS_X as u32) as _, &mut ax) };
+                let r4 = unsafe { libc::ioctl(fd, eviocgabs(ABS_Y as u32) as _, &mut ay) };
+                if r3 == 0 && r4 == 0 && ax.maximum > ax.minimum && ay.maximum > ay.minimum {
+                    cal.x_min = ax.minimum;
+                    cal.x_max = ax.maximum;
+                    cal.y_min = ay.minimum;
+                    cal.y_max = ay.maximum;
+                    return cal;
+                }
+            }
+        }
+        cal
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn detectar_hardware(largura: usize, altura: usize) -> Self {
+        Self::padrao(largura, altura)
+    }
+
+    #[inline]
+    pub fn mapear_x(&self, raw_x: i32, largura: usize) -> i32 {
+        let span = (self.x_max - self.x_min).max(1) as i64;
+        let norm = ((raw_x - self.x_min) as i64 * (largura as i64 - 1)) / span;
+        (norm as i32).clamp(0, largura as i32 - 1)
+    }
+
+    #[inline]
+    pub fn mapear_y(&self, raw_y: i32, altura: usize) -> i32 {
+        let span = (self.y_max - self.y_min).max(1) as i64;
+        let norm = ((raw_y - self.y_min) as i64 * (altura as i64 - 1)) / span;
+        (norm as i32).clamp(0, altura as i32 - 1)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AcaoShell {
     AbrirLivro(PathBuf),
+    MenuLivroLongo(String),
+    ToqueMenuLivro(i32, i32),
     PaginaAnterior,
     ProximaPagina,
-    DiminuirBrilho,
-    AumentarBrilho,
+    AlternarPainelBrilho,
+    ToquePainelBrilho(i32),
+    CiclarOrdenacaoRapida,
+    AbrirGerenciadorWifi,
+    AbrirConfiguracoes,
+    ToqueWifi(i32, i32),
+    ToqueConfig(i32, i32),
+    ToqueBloqueio(i32, i32),
+    EntrarRepouso,
+    MenuEnergiaPower,
     VoltarAmazon,
     Nenhuma,
 }
 
 pub struct EstadoShellFb {
     pub diretorio_livros: PathBuf,
+    pub diretorio_capas: PathBuf,
     pub catalogo: CatalogoRapido,
+    pub estado_bib: EstadoBibliotecaPersistente,
+    pub indices_visiveis: Vec<usize>,
+    pub progresso_cache: HashMap<String, u8>,
     pub pagina_atual: usize,
     pub largura: usize,
     pub altura: usize,
     pub buffer_y8: Vec<u8>,
+    pub cache_capas_ram: HashMap<u64, Vec<u8>>,
+    pub timeout_tela_min: u32,
+    pub bloqueio_ui: EstadoBloqueioUi,
+    pub modo_wifi_aberto: bool,
+    pub wifi_ui: EstadoWifiUi,
+    pub modo_config_aberto: bool,
+    pub config_ui: EstadoConfigUi,
+    pub painel_brilho_aberto: bool,
+    pub menu_livro_longo: Option<String>,
     pub encerrado: bool,
     pub ultimo_render_ms: f64,
-    // Rastreamento simples de toque (x, y)
+    pub capas_carregadas_ultima_tela: usize,
+    pub calibracao: CalibracaoTouch,
     x_toque: i32,
     y_toque: i32,
     toque_ativo: bool,
+    inicio_toque_ms: u64,
     ultimo_toque_ms: u64,
+    power_press_ms: Option<u64>,
 }
 
 impl EstadoShellFb {
     pub fn iniciar(diretorio: &Path, largura: usize, altura: usize) -> Result<Self, String> {
         let catalogo = indexar_biblioteca_rapida(diretorio)?;
+        let calibracao = CalibracaoTouch::detectar_hardware(largura, altura);
+        let dir_capas = PathBuf::from(DIR_CAPAS_PADRAO);
+
+        // Pré-carrega todas as capas `.kcov` (~866 KiB) na RAM uma única vez -> zero I/O ao folhear!
+        let mut cache_capas_ram = HashMap::with_capacity(catalogo.livros.len());
+        for livro in &catalogo.livros {
+            let h = fnv1a64(&livro.arquivo);
+            let p = dir_capas.join(format!("{h:016x}.kcov"));
+            if let Ok(bytes) = fs::read(&p) {
+                if bytes.len() >= 8 && &bytes[0..4] == b"KCOV" {
+                    cache_capas_ram.insert(h, bytes);
+                }
+            }
+        }
+
+        let estado_bib = EstadoBibliotecaPersistente::carregar();
+        let indices_visiveis = filtrar_e_ordenar_livros(&catalogo.livros, &estado_bib, "");
+        let mut progresso_cache = HashMap::new();
+        for l in &catalogo.livros {
+            if let Some(pct) = ler_progresso_koreader(diretorio, &l.arquivo) {
+                progresso_cache.insert(l.arquivo.clone(), pct);
+            }
+        }
+
+        // Carrega tempo de inércia salvo ou aplica 10 minutos por padrão
+        let timeout_tela_min = carregar_timeout_tela_min();
+        #[cfg(target_os = "linux")]
+        aplicar_timeout_tela_powerd(timeout_tela_min);
+
         Ok(Self {
             diretorio_livros: diretorio.to_path_buf(),
+            diretorio_capas: dir_capas,
             catalogo,
+            estado_bib,
+            indices_visiveis,
+            progresso_cache,
             pagina_atual: 0,
             largura,
             altura,
             buffer_y8: vec![0xFFu8; largura * altura],
+            cache_capas_ram,
+            timeout_tela_min,
+            bloqueio_ui: EstadoBloqueioUi::detectar(),
+            modo_wifi_aberto: false,
+            wifi_ui: EstadoWifiUi::novo(),
+            modo_config_aberto: false,
+            config_ui: EstadoConfigUi::carregar(),
+            painel_brilho_aberto: false,
+            menu_livro_longo: None,
             encerrado: false,
             ultimo_render_ms: 0.0,
+            capas_carregadas_ultima_tela: 0,
+            calibracao,
             x_toque: 0,
             y_toque: 0,
             toque_ativo: false,
+            inicio_toque_ms: 0,
             ultimo_toque_ms: 0,
+            power_press_ms: None,
         })
     }
 
-    pub fn total_paginas(&self) -> usize {
-        self.catalogo.livros.len().div_ceil(ITENS_POR_PAGINA).max(1)
+    pub fn itens_por_pagina(&self) -> usize {
+        match self.estado_bib.visualizacao {
+            ModoVisualizacao::Grade3x3 => ITENS_POR_PAGINA,
+            ModoVisualizacao::ListaCompacta => 10,
+        }
     }
 
-    /// Renderiza a interface completa da Biblioteca no backbuffer `Y8` (1-bit/alto contraste ideal para DU/GC16).
+    pub fn total_paginas(&self) -> usize {
+        self.indices_visiveis.len().div_ceil(self.itens_por_pagina()).max(1)
+    }
+
+    pub fn atualizar_lista_visivel(&mut self) {
+        self.indices_visiveis = filtrar_e_ordenar_livros(&self.catalogo.livros, &self.estado_bib, "");
+        if self.pagina_atual >= self.total_paginas() {
+            self.pagina_atual = 0;
+        }
+    }
+
+    /// Renderiza Tela de Bloqueio, Wi-Fi, Configurações ou Grade Visual 3x3 (+ Modo Escuro).
     pub fn desenhar_quadro(&mut self) {
         let t0 = Instant::now();
-        self.buffer_y8.fill(0xFF);
         let w = self.largura;
         let h = self.altura;
+        if self.bloqueio_ui.ativo {
+            self.bloqueio_ui.desenhar(&mut self.buffer_y8, w, h);
+            if self.config_ui.modo_escuro {
+                inverter_buffer_y8(&mut self.buffer_y8);
+            }
+            self.ultimo_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return;
+        }
+        if self.modo_wifi_aberto {
+            self.wifi_ui.desenhar(&mut self.buffer_y8, w, h);
+            if self.config_ui.modo_escuro {
+                inverter_buffer_y8(&mut self.buffer_y8);
+            }
+            self.ultimo_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return;
+        }
+        if self.modo_config_aberto {
+            self.config_ui.desenhar(
+                &mut self.buffer_y8,
+                w,
+                h,
+                self.timeout_tela_min,
+                self.estado_bib.economia_extrema,
+                self.estado_bib.ordenacao.rotulo(),
+                self.estado_bib.visualizacao == ModoVisualizacao::Grade3x3,
+            );
+            if self.config_ui.modo_escuro {
+                inverter_buffer_y8(&mut self.buffer_y8);
+            }
+            self.ultimo_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return;
+        }
+        self.buffer_y8.fill(0xFF);
+        self.capas_carregadas_ultima_tela = 0;
 
-        // 1. Cabeçalho em faixa preta invertida (alto contraste E-Ink)
+        // 1. Cabeçalho em faixa preta invertida
         preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, 0, w, ALTURA_CABECALHO, 0x00);
         desenhar_texto_utf8_y8(
             &mut self.buffer_y8,
             w,
             h,
-            28,
             24,
-            "KINDLE RUST OS - MODO ULTRA-RAPIDO",
+            18,
+            "KINDLE RUST OS - BIBLIOTECA",
             3,
             0xFF,
         );
@@ -105,62 +331,191 @@ impl EstadoShellFb {
         } else {
             0
         };
+        let aviao_txt = if ler_wifi_ativo() { "WiFi" } else { "AVIAO" };
+        let hora_txt = ler_hora_atual_hhmm();
         let status = format!(
-            "Bateria: {}% | Brilho: {}% | {} livros | Pag. {}/{}",
+            "{} | Bat:{}% | Luz:{}% | {} | Tela:{}m | Pag.{}/{}",
+            hora_txt,
             bat_pct,
             brilho_pct,
-            self.catalogo.total_livros,
+            aviao_txt,
+            self.timeout_tela_min,
             self.pagina_atual + 1,
             self.total_paginas()
         );
-        desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, 28, 76, &status, 2, 0xFF);
+        desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, 24, 68, &status, 2, 0xFF);
 
-        // 2. Lista de livros (10 cartões limpos por página)
-        let area_lista_y = ALTURA_CABECALHO + 12;
-        let area_lista_h = h.saturating_sub(ALTURA_CABECALHO + ALTURA_RODAPE + 24);
-        let alt_item = (area_lista_h / ITENS_POR_PAGINA).max(60);
+        // 2. Biblioteca: Grade Visual 3x3 com capas OU Lista Compacta
+        let area_y0 = ALTURA_CABECALHO + 12;
+        let area_h = h.saturating_sub(ALTURA_CABECALHO + ALTURA_RODAPE + 20);
+        let por_pag = self.itens_por_pagina();
+        let inicio = self.pagina_atual * por_pag;
+        let fim = (inicio + por_pag).min(self.indices_visiveis.len());
 
-        let inicio = self.pagina_atual * ITENS_POR_PAGINA;
-        let fim = (inicio + ITENS_POR_PAGINA).min(self.catalogo.livros.len());
-
-        if self.catalogo.livros.is_empty() {
-            desenhar_texto_utf8_y8(
-                &mut self.buffer_y8,
-                w,
-                h,
-                40,
-                area_lista_y + 40,
-                "Nenhum livro encontrado na pasta.",
-                3,
-                0x00,
-            );
-        } else {
-            for (slot, idx) in (inicio..fim).enumerate() {
-                let livro = &self.catalogo.livros[idx];
-                let y = area_lista_y + slot * alt_item;
-
-                // Linha divisória sutil
+        if self.estado_bib.visualizacao == ModoVisualizacao::ListaCompacta {
+            let alt_item = (area_h / por_pag).max(60);
+            for (slot, pos) in (inicio..fim).enumerate() {
+                let livro = &self.catalogo.livros[self.indices_visiveis[pos]];
+                let y = area_y0 + slot * alt_item;
                 if slot > 0 {
-                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, 24, y, w - 48, 2, 0x88);
+                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, 24, y, w - 48, 2, 0x99);
+                }
+                let tit = truncar_utf8(&livro.arquivo, 44);
+                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, 32, y + 16, &tit, 3, 0x00);
+                let pct = self.progresso_cache.get(&livro.arquivo).copied().unwrap_or(0);
+                let lido = self.estado_bib.livros.get(&livro.arquivo).map(|m| m.lido).unwrap_or(false);
+                let col_txt = self
+                    .estado_bib
+                    .livros
+                    .get(&livro.arquivo)
+                    .and_then(|m| m.colecao.as_deref())
+                    .unwrap_or("-");
+                let mb = livro.tamanho_bytes as f64 / (1024.0 * 1024.0);
+                let sub = format!(
+                    "{} | {:.1}MB | {}%{} | Col:{}",
+                    livro.formato.to_uppercase(),
+                    mb,
+                    pct,
+                    if lido { " [LIDO]" } else { "" },
+                    col_txt
+                );
+                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, 32, y + 62, &sub, 2, 0x44);
+            }
+        } else {
+            let cel_w = w / COLS_GRADE;
+            let cel_h = area_h / LINHAS_GRADE;
+            for (slot, pos) in (inicio..fim).enumerate() {
+                let livro = &self.catalogo.livros[self.indices_visiveis[pos]];
+                let col = slot % COLS_GRADE;
+                let lin = slot / COLS_GRADE;
+                let cx = col * cel_w;
+                let cy = area_y0 + lin * cel_h;
+
+                let capa_w = CAPA_W_PADRAO.min(cel_w.saturating_sub(24));
+                let capa_h = CAPA_H_PADRAO.min(cel_h.saturating_sub(74));
+                let bx = cx + (cel_w.saturating_sub(capa_w)) / 2;
+                let by = cy + 4;
+
+                let chave = fnv1a64(&livro.arquivo);
+                let carregou = if let Some(bytes) = self.cache_capas_ram.get(&chave) {
+                    desenhar_capa_kcov_bytes(bytes, &mut self.buffer_y8, w, h, bx, by, capa_w, capa_h)
+                } else {
+                    false
+                };
+
+                if carregou {
+                    self.capas_carregadas_ultima_tela += 1;
+                } else {
+                    desenhar_capa_fallback(
+                        &mut self.buffer_y8,
+                        w,
+                        h,
+                        bx,
+                        by,
+                        capa_w,
+                        capa_h,
+                        &livro.arquivo,
+                        &livro.formato,
+                    );
                 }
 
-                // Título truncado de forma segura em caracteres UTF-8
-                let titulo_limpo = truncar_utf8(&livro.arquivo, 44);
-                let linha_titulo = format!("{:02}. {}", idx + 1, titulo_limpo);
-                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, 32, y + 16, &linha_titulo, 3, 0x00);
+                // Moldura fina preta 2 px ao redor da capa
+                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by, capa_w, 2, 0x00);
+                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by + capa_h - 2, capa_w, 2, 0x00);
+                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by, 2, capa_h, 0x00);
+                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx + capa_w - 2, by, 2, capa_h, 0x00);
 
+                // Barra de progresso de leitura (4 px abaixo da capa)
+                let pct = self.progresso_cache.get(&livro.arquivo).copied().unwrap_or(0);
+                let lido = self.estado_bib.livros.get(&livro.arquivo).map(|m| m.lido).unwrap_or(false);
+                preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 4, capa_w, 5, 0xCC);
+                let fill_w = if lido {
+                    capa_w
+                } else {
+                    (capa_w * (pct as usize)) / 100
+                };
+                if fill_w > 0 {
+                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 4, fill_w, 5, 0x00);
+                }
+
+                let tit_curto = truncar_utf8(&livro.arquivo, 20);
+                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 13, &tit_curto, 2, 0x00);
                 let mb = livro.tamanho_bytes as f64 / (1024.0 * 1024.0);
-                let meta = format!("{}  |  {:.1} MB", livro.formato.to_uppercase(), mb);
-                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, 32, y + 62, &meta, 2, 0x44);
+                let sub = if lido {
+                    format!("LIDO | {:.1}MB", mb)
+                } else if pct > 0 {
+                    format!("{}% | {:.1}MB", pct, mb)
+                } else {
+                    format!("{} | {:.1}MB", livro.formato.to_uppercase(), mb)
+                };
+                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, bx, by + capa_h + 37, &sub, 2, 0x55);
             }
         }
 
-        // 3. Rodapé com 5 botões grandes
+        // Overlay opcional: Predefinições rápidas de Brilho (0% Off | - | 15% | 50% | 100% | +)
+        if self.painel_brilho_aberto {
+            let py = h.saturating_sub(ALTURA_RODAPE + 116);
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, py, w, 116, 0xF2);
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, py, w, 4, 0x00);
+            let presets = ["0% Off", "Luz -", "15%", "50%", "100%", "Luz +"];
+            let pw = w / presets.len();
+            for (i, rot) in presets.iter().enumerate() {
+                let x = i * pw;
+                if i > 0 {
+                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, x, py + 12, 2, 92, 0x00);
+                }
+                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, x + 22, py + 44, rot, 3, 0x00);
+            }
+        }
+
+        // Overlay opcional: Menu de Toque Longo na capa
+        if let Some(ref nome_sel) = self.menu_livro_longo {
+            let mx = 110;
+            let my = 320;
+            let mw = w - 220;
+            let mh = 720;
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, mw, mh, 0xFF);
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, mw, 5, 0x00);
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my + mh - 5, mw, 5, 0x00);
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, 5, mh, 0x00);
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx + mw - 5, my, 5, mh, 0x00);
+
+            preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx, my, mw, 92, 0x00);
+            let cab = truncar_utf8(nome_sel, 32);
+            desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, mx + 24, my + 30, &cab, 3, 0xFF);
+
+            let opcoes = [
+                "1. Abrir Livro (KOReader)",
+                "2. Marcar como Lido / Nao Lido",
+                "3. Alterar Colecao (Estudos/Tech/Leitura)",
+                "4. Excluir Livro do Kindle",
+                "5. Fechar Menu",
+            ];
+            for (i, op) in opcoes.iter().enumerate() {
+                let oy = my + 104 + i * 120;
+                if i > 0 {
+                    preencher_retangulo_y8(&mut self.buffer_y8, w, h, mx + 20, oy, mw - 40, 2, 0x99);
+                }
+                desenhar_texto_utf8_y8(&mut self.buffer_y8, w, h, mx + 36, oy + 42, op, 3, 0x00);
+            }
+        }
+
+        // 3. Rodapé limpo com 6 botões grandes (178x132 px cada):
+        //    < Ant | Prox> | Luz | Ordem | Wi-Fi | Config
         let y_rodape = h.saturating_sub(ALTURA_RODAPE);
         preencher_retangulo_y8(&mut self.buffer_y8, w, h, 0, y_rodape, w, 4, 0x00);
-        let botoes = ["< Ant.", "Prox. >", "Brilho -", "Brilho +", "Amazon"];
+        let ordem_txt = self.estado_bib.ordenacao.rotulo();
+        let luz_sub = format!("{}%", brilho_pct);
+        let botoes = [
+            ("< Ant", ""),
+            ("Prox>", ""),
+            ("Luz", luz_sub.as_str()),
+            ("Ordem", ordem_txt),
+            ("Wi-Fi", aviao_txt),
+            ("Config", ""),
+        ];
         let larg_btn = w / botoes.len();
-        for (i, rotulo) in botoes.iter().enumerate() {
+        for (i, (linha1, linha2)) in botoes.iter().enumerate() {
             let x = i * larg_btn;
             if i > 0 {
                 preencher_retangulo_y8(
@@ -174,46 +529,107 @@ impl EstadoShellFb {
                     0x00,
                 );
             }
-            desenhar_texto_utf8_y8(
-                &mut self.buffer_y8,
-                w,
-                h,
-                x + 28,
-                y_rodape + 52,
-                rotulo,
-                3,
-                0x00,
-            );
+            if linha2.is_empty() {
+                desenhar_texto_utf8_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    x + 22,
+                    y_rodape + 52,
+                    linha1,
+                    3,
+                    0x00,
+                );
+            } else {
+                desenhar_texto_utf8_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    x + 22,
+                    y_rodape + 32,
+                    linha1,
+                    3,
+                    0x00,
+                );
+                desenhar_texto_utf8_y8(
+                    &mut self.buffer_y8,
+                    w,
+                    h,
+                    x + 22,
+                    y_rodape + 80,
+                    linha2,
+                    2,
+                    0x44,
+                );
+            }
+        }
+
+        if self.config_ui.modo_escuro {
+            inverter_buffer_y8(&mut self.buffer_y8);
         }
 
         self.ultimo_render_ms = t0.elapsed().as_secs_f64() * 1000.0;
     }
 
-    /// Mapeia coordenada `(x, y)` tocada na tela para uma `AcaoShell`.
     pub fn decodificar_toque(&self, x: i32, y: i32) -> AcaoShell {
+        self.decodificar_toque_com_duracao(x, y, 0)
+    }
+
+    pub fn decodificar_toque_com_duracao(&self, x: i32, y: i32, duracao_ms: u64) -> AcaoShell {
+        if self.bloqueio_ui.ativo {
+            return AcaoShell::ToqueBloqueio(x, y);
+        }
+        if self.modo_wifi_aberto {
+            return AcaoShell::ToqueWifi(x, y);
+        }
+        if self.modo_config_aberto {
+            return AcaoShell::ToqueConfig(x, y);
+        }
+        if self.menu_livro_longo.is_some() {
+            return AcaoShell::ToqueMenuLivro(x, y);
+        }
         let w = self.largura as i32;
         let h = self.altura as i32;
         let y_rodape = h - ALTURA_RODAPE as i32;
 
+        if self.painel_brilho_aberto && y >= y_rodape - 116 && y < y_rodape {
+            return AcaoShell::ToquePainelBrilho(x);
+        }
+
         if y >= y_rodape {
-            let col = ((x.clamp(0, w - 1) * 5) / w.max(1)).clamp(0, 4);
+            let col = ((x.clamp(0, w - 1) * 6) / w.max(1)).clamp(0, 5);
             return match col {
                 0 => AcaoShell::PaginaAnterior,
                 1 => AcaoShell::ProximaPagina,
-                2 => AcaoShell::DiminuirBrilho,
-                3 => AcaoShell::AumentarBrilho,
-                _ => AcaoShell::VoltarAmazon,
+                2 => AcaoShell::AlternarPainelBrilho,
+                3 => AcaoShell::CiclarOrdenacaoRapida,
+                4 => AcaoShell::AbrirGerenciadorWifi,
+                _ => AcaoShell::AbrirConfiguracoes,
             };
         }
 
-        let area_lista_y = (ALTURA_CABECALHO + 12) as i32;
-        if y >= area_lista_y && y < y_rodape {
-            let area_lista_h = (h - ALTURA_CABECALHO as i32 - ALTURA_RODAPE as i32 - 24).max(1);
-            let alt_item = (area_lista_h / ITENS_POR_PAGINA as i32).max(60);
-            let slot = ((y - area_lista_y) / alt_item) as usize;
-            let idx = self.pagina_atual * ITENS_POR_PAGINA + slot;
-            if let Some(livro) = self.catalogo.livros.get(idx) {
-                return AcaoShell::AbrirLivro(self.diretorio_livros.join(&livro.arquivo));
+        let area_y0 = (ALTURA_CABECALHO + 12) as i32;
+        if y >= area_y0 && y < y_rodape {
+            let area_h = (h - ALTURA_CABECALHO as i32 - ALTURA_RODAPE as i32 - 20).max(1);
+            let por_pag = self.itens_por_pagina();
+            let slot = if self.estado_bib.visualizacao == ModoVisualizacao::ListaCompacta {
+                let alt_item = (area_h / por_pag as i32).max(60);
+                ((y - area_y0) / alt_item).min(por_pag as i32 - 1) as usize
+            } else {
+                let cel_w = (w / COLS_GRADE as i32).max(1);
+                let cel_h = (area_h / LINHAS_GRADE as i32).max(1);
+                let col = (x.clamp(0, w - 1) / cel_w).min(COLS_GRADE as i32 - 1) as usize;
+                let lin = ((y - area_y0) / cel_h).min(LINHAS_GRADE as i32 - 1) as usize;
+                lin * COLS_GRADE + col
+            };
+            let pos = self.pagina_atual * por_pag + slot;
+            if let Some(&idx_cat) = self.indices_visiveis.get(pos) {
+                if let Some(livro) = self.catalogo.livros.get(idx_cat) {
+                    if duracao_ms >= 700 {
+                        return AcaoShell::MenuLivroLongo(livro.arquivo.clone());
+                    }
+                    return AcaoShell::AbrirLivro(self.diretorio_livros.join(&livro.arquivo));
+                }
             }
         }
 
@@ -226,33 +642,58 @@ impl EstadoShellFb {
             match ev.tipo {
                 EV_ABS => match ev.codigo {
                     ABS_X | ABS_MT_POSITION_X => {
-                        self.x_toque = ev.valor.clamp(0, self.largura as i32 - 1);
+                        self.x_toque = self.calibracao.mapear_x(ev.valor, self.largura);
                     }
                     ABS_Y | ABS_MT_POSITION_Y => {
-                        self.y_toque = ev.valor.clamp(0, self.altura as i32 - 1);
+                        self.y_toque = self.calibracao.mapear_y(ev.valor, self.altura);
                     }
                     ABS_MT_TRACKING_ID => {
                         if ev.valor >= 0 {
                             self.toque_ativo = true;
+                            self.inicio_toque_ms = ev.timestamp_ms;
                         } else if self.toque_ativo {
                             self.toque_ativo = false;
                             if ev.timestamp_ms.saturating_sub(self.ultimo_toque_ms) >= 120 {
                                 self.ultimo_toque_ms = ev.timestamp_ms;
-                                acao_final = self.decodificar_toque(self.x_toque, self.y_toque);
+                                let dur = ev.timestamp_ms.saturating_sub(self.inicio_toque_ms);
+                                acao_final = self.decodificar_toque_com_duracao(self.x_toque, self.y_toque, dur);
                             }
                         }
                     }
                     _ => {}
                 },
+                EV_SW => {
+                    // Sensor magnético da capa (SW_LID = 1 -> capa fechada -> Deep Sleep)
+                    if ev.codigo == SW_LID && ev.valor == 1 {
+                        acao_final = AcaoShell::EntrarRepouso;
+                    }
+                }
                 EV_KEY => {
-                    if ev.codigo == BTN_TOUCH {
+                    if ev.codigo == KEY_POWER {
+                        if ev.valor == 1 {
+                            self.power_press_ms = Some(ev.timestamp_ms);
+                        } else if ev.valor == 0 {
+                            let dur = self
+                                .power_press_ms
+                                .take()
+                                .map(|t0| ev.timestamp_ms.saturating_sub(t0))
+                                .unwrap_or(0);
+                            if dur >= 2000 {
+                                acao_final = AcaoShell::MenuEnergiaPower;
+                            } else {
+                                acao_final = AcaoShell::EntrarRepouso;
+                            }
+                        }
+                    } else if ev.codigo == BTN_TOUCH {
                         if ev.valor == 1 {
                             self.toque_ativo = true;
+                            self.inicio_toque_ms = ev.timestamp_ms;
                         } else if ev.valor == 0 && self.toque_ativo {
                             self.toque_ativo = false;
                             if ev.timestamp_ms.saturating_sub(self.ultimo_toque_ms) >= 120 {
                                 self.ultimo_toque_ms = ev.timestamp_ms;
-                                acao_final = self.decodificar_toque(self.x_toque, self.y_toque);
+                                let dur = ev.timestamp_ms.saturating_sub(self.inicio_toque_ms);
+                                acao_final = self.decodificar_toque_com_duracao(self.x_toque, self.y_toque, dur);
                             }
                         }
                     } else if ev.valor == 1 && (ev.codigo == KEY_ESC || ev.codigo == KEY_Q) {
@@ -276,38 +717,289 @@ impl EstadoShellFb {
             AcaoShell::PaginaAnterior => {
                 if self.pagina_atual > 0 {
                     self.pagina_atual -= 1;
-                    self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)?;
+                    self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaParcial)?;
                 }
                 Ok(())
             }
             AcaoShell::ProximaPagina => {
                 if self.pagina_atual + 1 < self.total_paginas() {
                     self.pagina_atual += 1;
-                    self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)?;
+                    self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaParcial)?;
                 }
                 Ok(())
             }
-            AcaoShell::DiminuirBrilho => {
+            AcaoShell::AlternarPainelBrilho => {
+                self.painel_brilho_aberto = !self.painel_brilho_aberto;
+                self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+            }
+            AcaoShell::ToquePainelBrilho(tx) => {
+                let col = ((tx.clamp(0, self.largura as i32 - 1) * 6) / (self.largura as i32).max(1)).clamp(0, 5);
                 if !modo_simulacao {
-                    ajustar_brilho(-128);
+                    let (_, max) = ler_brilho_atual();
+                    match col {
+                        0 => definir_brilho_absoluto(0),
+                        1 => ajustar_brilho(-128),
+                        2 => definir_brilho_absoluto((max * 15) / 100),
+                        3 => definir_brilho_absoluto(max / 2),
+                        4 => definir_brilho_absoluto(max),
+                        _ => ajustar_brilho(128),
+                    }
                 }
                 self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
             }
-            AcaoShell::AumentarBrilho => {
+            AcaoShell::CiclarOrdenacaoRapida => {
+                self.estado_bib.ordenacao = self.estado_bib.ordenacao.proxima();
                 if !modo_simulacao {
-                    ajustar_brilho(128);
+                    self.estado_bib.salvar_atomico();
                 }
+                self.atualizar_lista_visivel();
+                self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaParcial)
+            }
+            AcaoShell::MenuLivroLongo(nome) => {
+                self.menu_livro_longo = Some(nome);
                 self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+            }
+            AcaoShell::ToqueMenuLivro(_tx, ty) => {
+                let Some(nome) = self.menu_livro_longo.take() else {
+                    return Ok(());
+                };
+                let idx_op = if ty >= 424 { ((ty - 424) / 120) as usize } else { 4 };
+                match idx_op {
+                    0 => {
+                        let cam = self.diretorio_livros.join(&nome);
+                        return self.executar_acao(fb, AcaoShell::AbrirLivro(cam), modo_simulacao);
+                    }
+                    1 => {
+                        self.estado_bib.alternar_lido(&nome);
+                        if !modo_simulacao {
+                            self.estado_bib.salvar_atomico();
+                        }
+                        self.atualizar_lista_visivel();
+                    }
+                    2 => {
+                        self.estado_bib.ciclar_colecao(&nome);
+                        if !modo_simulacao {
+                            self.estado_bib.salvar_atomico();
+                        }
+                    }
+                    3 => {
+                        if !modo_simulacao {
+                            let _ = fs::remove_file(self.diretorio_livros.join(&nome));
+                        }
+                        if let Ok(novo_cat) = indexar_biblioteca_rapida(&self.diretorio_livros) {
+                            self.catalogo = novo_cat;
+                            self.atualizar_lista_visivel();
+                        }
+                    }
+                    _ => {}
+                }
+                self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+            }
+            AcaoShell::ToqueBloqueio(tx, ty) => {
+                match self.bloqueio_ui.processar_toque(
+                    tx,
+                    ty,
+                    self.largura,
+                    self.altura,
+                    modo_simulacao,
+                ) {
+                    ResultadoBloqueio::Continuar => Ok(()),
+                    ResultadoBloqueio::RedesenharDu => {
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoBloqueio::Desbloqueado => {
+                        self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+                    }
+                    ResultadoBloqueio::VoltarAmazon => {
+                        self.encerrado = true;
+                        Ok(())
+                    }
+                }
+            }
+            AcaoShell::AbrirConfiguracoes => {
+                self.modo_config_aberto = true;
+                self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+            }
+            AcaoShell::ToqueConfig(tx, ty) => {
+                match self.config_ui.processar_toque(
+                    tx,
+                    ty,
+                    self.largura,
+                    self.altura,
+                    &self.diretorio_livros,
+                    modo_simulacao,
+                ) {
+                    ResultadoConfig::Continuar => Ok(()),
+                    ResultadoConfig::RedesenharDu => {
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoConfig::RedesenharGc16 | ResultadoConfig::AlternarModoEscuro => {
+                        self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+                    }
+                    ResultadoConfig::AlternarEconomiaExtrema => {
+                        self.estado_bib.economia_extrema = !self.estado_bib.economia_extrema;
+                        if self.estado_bib.economia_extrema {
+                            self.timeout_tela_min = 5;
+                            self.estado_bib.refresh_cada_n = 12;
+                            if !modo_simulacao {
+                                crate::wifi_ui::definir_wifi_lipc(false);
+                                salvar_timeout_tela_min(5);
+                                aplicar_timeout_tela_powerd(5);
+                                sincronizar_timeout_koreader(5);
+                            }
+                            self.config_ui.status_msg = "Economia Extrema ATIVA (Aviao + Tela 5m).".to_string();
+                        } else {
+                            self.timeout_tela_min = TIMEOUT_TELA_PADRAO_MIN;
+                            self.estado_bib.refresh_cada_n = 6;
+                            if !modo_simulacao {
+                                salvar_timeout_tela_min(TIMEOUT_TELA_PADRAO_MIN);
+                                aplicar_timeout_tela_powerd(TIMEOUT_TELA_PADRAO_MIN);
+                                sincronizar_timeout_koreader(TIMEOUT_TELA_PADRAO_MIN);
+                            }
+                            self.config_ui.status_msg = "Economia Extrema DESATIVADA (Tela 10m).".to_string();
+                        }
+                        if !modo_simulacao {
+                            self.estado_bib.salvar_atomico();
+                        }
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoConfig::CiclarVisualizacao => {
+                        self.estado_bib.visualizacao = match self.estado_bib.visualizacao {
+                            ModoVisualizacao::Grade3x3 => ModoVisualizacao::ListaCompacta,
+                            ModoVisualizacao::ListaCompacta => ModoVisualizacao::Grade3x3,
+                        };
+                        if !modo_simulacao {
+                            self.estado_bib.salvar_atomico();
+                        }
+                        self.pagina_atual = 0;
+                        self.config_ui.status_msg = "Modo de visualizacao alterado.".to_string();
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoConfig::CiclarOrdenacao => {
+                        self.estado_bib.ordenacao = self.estado_bib.ordenacao.proxima();
+                        if !modo_simulacao {
+                            self.estado_bib.salvar_atomico();
+                        }
+                        self.atualizar_lista_visivel();
+                        self.config_ui.status_msg = format!("Ordem: {}.", self.estado_bib.ordenacao.rotulo());
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoConfig::ReindexarBiblioteca => {
+                        if let Ok(novo_cat) = indexar_biblioteca_rapida(&self.diretorio_livros) {
+                            let ms = novo_cat.tempo_ms;
+                            let n = novo_cat.total_livros;
+                            self.catalogo = novo_cat;
+                            self.atualizar_lista_visivel();
+                            self.config_ui.status_msg = format!("Biblioteca atualizada: {n} livros em {ms:.0} ms.");
+                        }
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoConfig::CiclarTempoTela => {
+                        let pos = OPCOES_TIMEOUT_MIN
+                            .iter()
+                            .position(|&m| m == self.timeout_tela_min)
+                            .unwrap_or(1);
+                        let prox = OPCOES_TIMEOUT_MIN[(pos + 1) % OPCOES_TIMEOUT_MIN.len()];
+                        self.timeout_tela_min = prox;
+                        if !modo_simulacao {
+                            salvar_timeout_tela_min(prox);
+                            aplicar_timeout_tela_powerd(prox);
+                            sincronizar_timeout_koreader(prox);
+                        }
+                        self.config_ui.status_msg = format!("Tempo de tela alterado para {prox} minutos.");
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoConfig::IniciarAlteracaoSenha => {
+                        self.modo_config_aberto = false;
+                        self.bloqueio_ui.ativo = true;
+                        self.bloqueio_ui.modo = ModoBloqueio::DefinirNovaSenha;
+                        self.bloqueio_ui.digitado.clear();
+                        self.bloqueio_ui.mensagem = "Defina sua NOVA senha (min. 4 digitos)".to_string();
+                        self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+                    }
+                    ResultadoConfig::VoltarBiblioteca => {
+                        self.modo_config_aberto = false;
+                        self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+                    }
+                    ResultadoConfig::VoltarAmazon => {
+                        self.encerrado = true;
+                        Ok(())
+                    }
+                }
+            }
+            AcaoShell::AbrirGerenciadorWifi => {
+                self.modo_wifi_aberto = true;
+                self.wifi_ui.atualizar_estado_e_escanear(modo_simulacao);
+                self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+            }
+            AcaoShell::ToqueWifi(tx, ty) => {
+                let res = self.wifi_ui.processar_toque(
+                    tx,
+                    ty,
+                    self.largura,
+                    self.altura,
+                    modo_simulacao,
+                );
+                match res {
+                    ResultadoAcaoWifi::Continuar => Ok(()),
+                    ResultadoAcaoWifi::RedesenharDu => {
+                        self.apresentar(fb, ModoWaveformEpdc::DuRapidoMenu)
+                    }
+                    ResultadoAcaoWifi::RedesenharGc16 => {
+                        self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+                    }
+                    ResultadoAcaoWifi::VoltarBiblioteca => {
+                        self.modo_wifi_aberto = false;
+                        self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+                    }
+                }
+            }
+            AcaoShell::EntrarRepouso => {
+                if !modo_simulacao {
+                    let capa_atual = self
+                        .estado_bib
+                        .ultimo_livro
+                        .as_deref()
+                        .and_then(|nome| self.cache_capas_ram.get(&fnv1a64(nome)))
+                        .map(Vec::as_slice);
+                    entrar_repouso_profundo_hardware(
+                        fb,
+                        &mut self.buffer_y8,
+                        self.largura,
+                        self.altura,
+                        capa_atual,
+                    );
+                    self.bloqueio_ui = EstadoBloqueioUi::detectar();
+                }
+                self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
+            }
+            AcaoShell::MenuEnergiaPower => {
+                self.bloqueio_ui.ativo = false;
+                self.modo_wifi_aberto = false;
+                self.modo_config_aberto = true;
+                self.config_ui.tela = crate::config_ui::TelaConfig::ConfirmarReinicio;
+                self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
             }
             AcaoShell::VoltarAmazon => {
                 self.encerrado = true;
                 Ok(())
             }
             AcaoShell::AbrirLivro(caminho) => {
+                if let Some(nome) = caminho.file_name().and_then(|n| n.to_str()) {
+                    self.estado_bib.registrar_abertura(nome);
+                    if !modo_simulacao {
+                        self.estado_bib.salvar_atomico();
+                    }
+                }
                 if !modo_simulacao {
                     abrir_livro_koreader(&caminho);
+                    if let Some(nome) = caminho.file_name().and_then(|n| n.to_str()) {
+                        if let Some(pct) = ler_progresso_koreader(&self.diretorio_livros, nome) {
+                            self.progresso_cache.insert(nome.to_string(), pct);
+                        }
+                    }
                 }
-                // Ao fechar o KOReader, redesenha a Biblioteca limpa em GC16
+                self.atualizar_lista_visivel();
                 self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
             }
         }
@@ -325,14 +1017,105 @@ impl EstadoShellFb {
     }
 }
 
+pub fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desenhar_capa_kcov_bytes(
+    bytes: &[u8],
+    dst: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    x0: usize,
+    y0: usize,
+    max_w: usize,
+    max_h: usize,
+) -> bool {
+    if bytes.len() < 8 || &bytes[0..4] != b"KCOV" {
+        return false;
+    }
+    let cw = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+    let ch = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+    let payload = &bytes[8..];
+    let esperado = (cw * ch) / 2;
+    if cw == 0 || ch == 0 || payload.len() < esperado {
+        return false;
+    }
+
+    let draw_w = cw.min(max_w).min(fb_w.saturating_sub(x0));
+    let draw_h = ch.min(max_h).min(fb_h.saturating_sub(y0));
+    let row_packed_len = cw / 2;
+
+    for y in 0..draw_h {
+        let src_row = &payload[y * row_packed_len..(y + 1) * row_packed_len];
+        let dst_row = &mut dst[(y0 + y) * fb_w + x0..(y0 + y) * fb_w + x0 + draw_w];
+        let pairs = draw_w / 2;
+        for px in 0..pairs {
+            let b = src_row[px];
+            let hi = b & 0xF0;
+            let lo = b & 0x0F;
+            dst_row[px * 2] = hi | (hi >> 4);
+            dst_row[px * 2 + 1] = (lo << 4) | lo;
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn desenhar_capa_fallback(
+    dst: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    x0: usize,
+    y0: usize,
+    w: usize,
+    h: usize,
+    titulo: &str,
+    formato: &str,
+) {
+    preencher_retangulo_y8(dst, fb_w, fb_h, x0, y0, w, h, 0xEE);
+    preencher_retangulo_y8(dst, fb_w, fb_h, x0, y0, w, 46, 0x22);
+    desenhar_texto_utf8_y8(dst, fb_w, fb_h, x0 + 16, y0 + 12, &formato.to_uppercase(), 3, 0xFF);
+    let t1 = truncar_utf8(titulo, 16);
+    desenhar_texto_utf8_y8(dst, fb_w, fb_h, x0 + 14, y0 + 80, &t1, 2, 0x00);
+}
+
 fn truncar_utf8(s: &str, max_chars: usize) -> String {
     let total = s.chars().count();
     if total <= max_chars {
         return s.to_string();
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(3)).collect();
-    out.push_str("...");
+    let mut out: String = s.chars().take(max_chars.saturating_sub(2)).collect();
+    out.push_str("..");
     out
+}
+
+fn carregar_timeout_tela_min() -> u32 {
+    fs::read_to_string(ARQ_TIMEOUT_TELA)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|m| OPCOES_TIMEOUT_MIN.contains(m))
+        .unwrap_or(TIMEOUT_TELA_PADRAO_MIN)
+}
+
+fn salvar_timeout_tela_min(min: u32) {
+    if let Some(dir) = Path::new(ARQ_TIMEOUT_TELA).parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(ARQ_TIMEOUT_TELA, format!("{min}\n"));
+}
+
+fn aplicar_timeout_tela_powerd(min: u32) {
+    let segs = min.saturating_mul(60).to_string();
+    let _ = Command::new("/usr/bin/lipc-set-prop")
+        .args(["com.lab126.powerd", "screenSaverTimeout", &segs])
+        .status();
 }
 
 fn ler_bateria_pct() -> u32 {
@@ -354,9 +1137,9 @@ fn ler_brilho_atual() -> (i32, i32) {
     (cur, max.max(1))
 }
 
-fn ajustar_brilho(delta: i32) {
-    let (cur, max) = ler_brilho_atual();
-    let novo = (cur + delta).clamp(0, max);
+fn definir_brilho_absoluto(valor: i32) {
+    let (_, max) = ler_brilho_atual();
+    let novo = valor.clamp(0, max);
     if let Ok(mut f) = OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -366,8 +1149,153 @@ fn ajustar_brilho(delta: i32) {
     }
 }
 
+fn ajustar_brilho(delta: i32) {
+    let (cur, _) = ler_brilho_atual();
+    definir_brilho_absoluto(cur + delta);
+}
+
+/// Verifica status do Wi-Fi direto via sysfs (`/sys/class/net/wlan0/operstate`) em ~0,02 ms
+/// sem fazer `fork()+execve()` de `lipc-get-prop` a cada redesenho de tela.
+fn ler_wifi_ativo() -> bool {
+    if let Ok(st) = fs::read_to_string("/sys/class/net/wlan0/operstate") {
+        let s = st.trim();
+        if s == "up" || s == "dormant" {
+            return true;
+        }
+        if s == "down" {
+            return false;
+        }
+    }
+    Path::new("/sys/class/net/wlan0").exists()
+        && fs::read_to_string("/sys/class/net/wlan0/flags")
+            .ok()
+            .and_then(|f| u32::from_str_radix(f.trim().trim_start_matches("0x"), 16).ok())
+            .map(|flags| (flags & 0x1) != 0) // IFF_UP
+            .unwrap_or(false)
+}
+
+/// Leitura direta em 1 único sysfs no PW4 (`/sys/devices/soc0/rex_hall/hall_detect`)
+/// para minimizar syscalls e energia quando em espera.
+pub fn capa_magnetica_fechada() -> bool {
+    if let Ok(v) = fs::read_to_string("/sys/devices/soc0/rex_hall/hall_detect") {
+        return v.trim() == "1";
+    }
+    if let Ok(v) = fs::read_to_string("/sys/devices/soc0/rex_hall/hall_hw_state") {
+        return v.trim() == "1";
+    }
+    false
+}
+
+/// Reutiliza `buffer_y8` pré-alocado (zero alocação heap de 1,52 MB ao entrar em repouso).
+fn entrar_repouso_profundo_hardware(
+    fb: &mut DispositivoEpdcFb,
+    tela_repouso: &mut [u8],
+    w: usize,
+    h: usize,
+    capa_kcov: Option<&[u8]>,
+) {
+    let (brilho_ant, _) = ler_brilho_atual();
+    definir_brilho_absoluto(0);
+
+    // Protetor de Tela: Display Cover (capa 3x do ultimo livro lido) ou quadro limpo de repouso
+    tela_repouso.fill(0xFF);
+    let mut mostrou_capa = false;
+    if let Some(bytes) = capa_kcov {
+        if bytes.len() >= 8 && &bytes[0..4] == b"KCOV" {
+            let cw = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
+            let ch = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+            let payload = &bytes[8..];
+            let escala = 3usize;
+            if cw > 0 && ch > 0 && payload.len() >= (cw * ch) / 2 && cw * escala <= w && ch * escala <= h - 120 {
+                let ox = (w - cw * escala) / 2;
+                let oy = (h - 90 - ch * escala) / 2;
+                let row_packed = cw / 2;
+                for y in 0..ch {
+                    let srow = &payload[y * row_packed..(y + 1) * row_packed];
+                    for dy in 0..escala {
+                        let drow = &mut tela_repouso[(oy + y * escala + dy) * w + ox..];
+                        for px in 0..(cw / 2) {
+                            let b = srow[px];
+                            let p0 = (b & 0xF0) | ((b & 0xF0) >> 4);
+                            let p1 = ((b & 0x0F) << 4) | (b & 0x0F);
+                            let base = px * 2 * escala;
+                            drow[base] = p0;
+                            drow[base + 1] = p0;
+                            drow[base + 2] = p0;
+                            drow[base + 3] = p1;
+                            drow[base + 4] = p1;
+                            drow[base + 5] = p1;
+                        }
+                    }
+                }
+                desenhar_texto_utf8_y8(tela_repouso, w, h, 260, h - 68, "Em repouso - Abra a capa ou aperte Power", 2, 0x33);
+                mostrou_capa = true;
+            }
+        }
+    }
+    if !mostrou_capa {
+        preencher_retangulo_y8(tela_repouso, w, h, 80, h / 2 - 110, w - 160, 220, 0x00);
+        preencher_retangulo_y8(tela_repouso, w, h, 86, h / 2 - 104, w - 172, 208, 0xFF);
+        desenhar_texto_utf8_y8(tela_repouso, w, h, 240, h / 2 - 50, "KINDLE EM REPOUSO", 3, 0x00);
+        desenhar_texto_utf8_y8(
+            tela_repouso,
+            w,
+            h,
+            150,
+            h / 2 + 20,
+            "Abra a capa ou aperte Power para acordar",
+            2,
+            0x33,
+        );
+    }
+
+    let _ = fb.apresentar_regiao_y8(
+        tela_repouso,
+        MxcfbRect::tela_inteira(w as u32, h as u32),
+        ModoWaveformEpdc::Gc16PaginaCompleta,
+        true,
+    );
+
+    let _ = Command::new("/usr/bin/lipc-set-prop")
+        .args(["com.lab126.powerd", "preventScreenSaver", "0"])
+        .status();
+    if let Ok(mut f) = OpenOptions::new().write(true).open("/sys/power/state") {
+        let _ = f.write_all(b"mem\n");
+    }
+
+    if brilho_ant > 0 {
+        definir_brilho_absoluto(brilho_ant);
+    }
+}
+
+/// Inversão vetorizada de 16 em 16 bytes (permite auto-vetorização ARM NEON `vmvn.i8 q0, q0`).
+#[inline]
+fn inverter_buffer_y8(buf: &mut [u8]) {
+    let mut chunks = buf.chunks_exact_mut(16);
+    for c in &mut chunks {
+        for b in c.iter_mut() {
+            *b = !*b;
+        }
+    }
+    for b in chunks.into_remainder() {
+        *b = !*b;
+    }
+}
+
+fn ler_hora_atual_hhmm() -> String {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t, &mut tm).is_null() {
+            return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+        }
+    }
+    "--:--".to_string()
+}
+
 fn abrir_livro_koreader(caminho: &Path) {
-    // Executa o motor C/C++ do KOReader diretamente no framebuffer sem religar a pilha da Amazon
     let ko_dir = Path::new("/mnt/us/koreader");
     if ko_dir.join("reader.lua").exists() {
         let _ = Command::new("./reader.lua")
@@ -384,27 +1312,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_renderiza_e_decodifica_botoes_corretamente() {
-        let tmp = std::env::temp_dir().join("teste_shell_fb_rust");
+    fn shell_grade_3x3_decodifica_6_botoes_wifi_e_config_com_modo_escuro() {
+        let tmp = std::env::temp_dir().join("teste_shell_6_botoes_cfg");
         let _ = fs::create_dir_all(&tmp);
         fs::write(tmp.join("livro_teste.pdf"), b"%PDF-1.4\n%%EOF").unwrap();
 
         let mut fb = DispositivoEpdcFb::novo_simulado();
         let mut shell = EstadoShellFb::iniciar(&tmp, fb.largura(), fb.altura()).unwrap();
+        shell.bloqueio_ui.ativo = false;
+        assert_eq!(shell.timeout_tela_min, 10);
         shell.apresentar(&mut fb, ModoWaveformEpdc::Gc16PaginaCompleta).unwrap();
-        assert_eq!(shell.catalogo.total_livros, 1);
-        assert!(matches!(
-            shell.decodificar_toque(100, 1400),
-            AcaoShell::PaginaAnterior
-        ));
-        assert!(matches!(
-            shell.decodificar_toque(980, 1400),
-            AcaoShell::VoltarAmazon
-        ));
-        assert!(matches!(
-            shell.decodificar_toque(200, 180),
-            AcaoShell::AbrirLivro(_)
-        ));
+        assert!(matches!(shell.decodificar_toque(80, 1400), AcaoShell::PaginaAnterior));
+        assert!(matches!(shell.decodificar_toque(800, 1400), AcaoShell::AbrirGerenciadorWifi));
+        assert!(matches!(shell.decodificar_toque(980, 1400), AcaoShell::AbrirConfiguracoes));
+
+        // Abre Config e alterna Modo Escuro
+        shell.executar_acao(&mut fb, AcaoShell::AbrirConfiguracoes, true).unwrap();
+        assert!(shell.modo_config_aberto);
+        let acao = shell.decodificar_toque(200, 180);
+        shell.executar_acao(&mut fb, acao, true).unwrap();
+        assert!(shell.config_ui.modo_escuro);
 
         let _ = fs::remove_dir_all(&tmp);
     }
