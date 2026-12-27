@@ -29,5 +29,6 @@
     ["autodim_duration_seconds"] = 120,
     ["provider_cache_max_memsize"] = 16777216,
     ["precache_next_page"] = true,
+    ["save_document"] = "always",
     ["wifi_enable_action"] = "prompt",
 }
