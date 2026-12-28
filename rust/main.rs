@@ -288,18 +288,27 @@ fn executar_cli() -> Result<(), String> {
                     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
                     instalar_tratadores_sinal();
-                    // Garante controlador goodix-ts fisicamente ligado e destravado no arranque
+                    // Aplica automaticamente o perfil salvo pelo usuário (Ultra Econômico / Balanceado / Ultrarrápido)
+                    kindle_reader_fb::shell_fb::aplicar_perfil_desempenho(
+                        shell.estado_bib.perfil_desempenho,
+                    );
                     kindle_reader_fb::shell_fb::garantir_touch_destravado();
 
                     let mut coletor = ColetorEvdevLinux::abrir_dispositivos_padrao();
                     let mut capa_estava_fechada = kindle_reader_fb::shell_fb::capa_magnetica_fechada();
                     let mut ultima_atividade = Instant::now();
+                    let mut brilho_antes_dim: Option<i32> = None;
 
                     while !shell.encerrado && !SINAL_ENCERRAMENTO.load(Ordering::Relaxed) {
-                        // Timeout de 1000 ms (0% CPU em repouso; toques/Power acordam em 0 ms)
-                        let rajada = coletor.aguardar_e_drenar_rajada(1000);
+                        // Timeout dinâmico conforme o perfil (Ultra Eco: 3000ms | Bal: 1500ms | Rapido: 1000ms)
+                        let poll_ms = shell.estado_bib.perfil_desempenho.poll_timeout_ms();
+                        let rajada = coletor.aguardar_e_drenar_rajada(poll_ms);
                         if !rajada.is_empty() {
                             ultima_atividade = Instant::now();
+                            // Restaura LEDs instantaneamente ao primeiro toque se Auto-Dim apagou
+                            if let Some(b_ant) = brilho_antes_dim.take() {
+                                kindle_reader_fb::shell_fb::definir_brilho_absoluto(b_ant);
+                            }
                             let acao = shell.processar_rajada_evdev(&rajada);
                             shell.executar_acao(&mut fb, acao, false)?;
                         }
@@ -308,6 +317,7 @@ fn executar_cli() -> Result<(), String> {
                         // do botão Power de despertar e ativa debounce de 1.5s contra re-suspensão!
                         if shell.acordou_de_repouso {
                             shell.acordou_de_repouso = false;
+                            brilho_antes_dim = None;
                             kindle_reader_fb::shell_fb::garantir_touch_destravado();
                             coletor = ColetorEvdevLinux::abrir_dispositivos_padrao();
                             let _ = coletor.aguardar_e_drenar_rajada(150);
@@ -322,9 +332,22 @@ fn executar_cli() -> Result<(), String> {
                             continue;
                         }
 
+                        // Auto-Dim dos LEDs frontais conforme o perfil (60s / 120s / 300s)
+                        let auto_dim_s = shell.estado_bib.perfil_desempenho.auto_dim_segundos();
+                        if brilho_antes_dim.is_none() && ultima_atividade.elapsed().as_secs() >= auto_dim_s {
+                            let (cur_b, _) = kindle_reader_fb::shell_fb::ler_brilho_atual();
+                            if cur_b > 0 {
+                                brilho_antes_dim = Some(cur_b);
+                                kindle_reader_fb::shell_fb::definir_brilho_absoluto(0);
+                            }
+                        }
+
                         // Sensor magnético da capa fechada -> entra em repouso profundo (PM_SUSPEND_MEM)
                         let fechada_agora = kindle_reader_fb::shell_fb::capa_magnetica_fechada();
                         if fechada_agora && !capa_estava_fechada {
+                            if let Some(b_ant) = brilho_antes_dim.take() {
+                                kindle_reader_fb::shell_fb::definir_brilho_absoluto(b_ant);
+                            }
                             shell.executar_acao(
                                 &mut fb,
                                 kindle_reader_fb::shell_fb::AcaoShell::EntrarRepouso,
@@ -341,6 +364,9 @@ fn executar_cli() -> Result<(), String> {
                             (shell.timeout_tela_min as u64).saturating_mul(60).max(300)
                         };
                         if ultima_atividade.elapsed().as_secs() >= limite_s {
+                            if let Some(b_ant) = brilho_antes_dim.take() {
+                                kindle_reader_fb::shell_fb::definir_brilho_absoluto(b_ant);
+                            }
                             shell.executar_acao(
                                 &mut fb,
                                 kindle_reader_fb::shell_fb::AcaoShell::EntrarRepouso,

@@ -10,6 +10,7 @@
 use crate::biblioteca_ext::{
     filtrar_e_ordenar_livros, ler_progresso_koreader, ler_ultima_pagina_koreader,
     sincronizar_ultima_pagina_no_sdr, EstadoBibliotecaPersistente, ModoVisualizacao,
+    PerfilDesempenho,
 };
 use crate::bloqueio_ui::{EstadoBloqueioUi, ModoBloqueio, ResultadoBloqueio};
 use crate::config_ui::{
@@ -330,8 +331,8 @@ impl EstadoShellFb {
                 w,
                 h,
                 self.timeout_tela_min,
-                self.estado_bib.economia_extrema,
-                self.estado_bib.ordenacao.rotulo(),
+                self.estado_bib.perfil_desempenho.rotulo(),
+                self.estado_bib.ordenacao.rotulo_completo(),
                 self.estado_bib.visualizacao == ModoVisualizacao::Grade3x3,
             );
             if self.config_ui.modo_escuro {
@@ -921,27 +922,39 @@ impl EstadoShellFb {
                         self.apresentar(fb, ModoWaveformEpdc::Gc16PaginaCompleta)
                     }
                     ResultadoConfig::AlternarEconomiaExtrema => {
-                        self.estado_bib.economia_extrema = !self.estado_bib.economia_extrema;
-                        if self.estado_bib.economia_extrema {
-                            self.timeout_tela_min = 5;
-                            self.estado_bib.refresh_cada_n = 12;
-                            if !modo_simulacao {
-                                crate::wifi_ui::definir_wifi_lipc(false);
-                                salvar_timeout_tela_min(5);
-                                aplicar_timeout_tela_powerd(5);
-                                sincronizar_timeout_koreader(5);
+                        let novo_perfil = self.estado_bib.perfil_desempenho.proximo();
+                        self.estado_bib.perfil_desempenho = novo_perfil;
+                        self.estado_bib.economia_extrema =
+                            novo_perfil == PerfilDesempenho::UltraEconomico;
+                        match novo_perfil {
+                            PerfilDesempenho::UltraEconomico => {
+                                self.timeout_tela_min = 5;
+                                self.estado_bib.refresh_cada_n = 12;
+                                if !modo_simulacao {
+                                    salvar_timeout_tela_min(5);
+                                    aplicar_timeout_tela_powerd(5);
+                                    sincronizar_timeout_koreader(5);
+                                    aplicar_perfil_desempenho(novo_perfil);
+                                }
                             }
-                            self.config_ui.status_msg = "Economia Extrema ATIVA (Aviao + Tela 5m).".to_string();
-                        } else {
-                            self.timeout_tela_min = TIMEOUT_TELA_PADRAO_MIN;
-                            self.estado_bib.refresh_cada_n = 6;
-                            if !modo_simulacao {
-                                salvar_timeout_tela_min(TIMEOUT_TELA_PADRAO_MIN);
-                                aplicar_timeout_tela_powerd(TIMEOUT_TELA_PADRAO_MIN);
-                                sincronizar_timeout_koreader(TIMEOUT_TELA_PADRAO_MIN);
+                            PerfilDesempenho::Balanceado => {
+                                self.timeout_tela_min = TIMEOUT_TELA_PADRAO_MIN;
+                                self.estado_bib.refresh_cada_n = 6;
+                                if !modo_simulacao {
+                                    salvar_timeout_tela_min(TIMEOUT_TELA_PADRAO_MIN);
+                                    aplicar_timeout_tela_powerd(TIMEOUT_TELA_PADRAO_MIN);
+                                    sincronizar_timeout_koreader(TIMEOUT_TELA_PADRAO_MIN);
+                                    aplicar_perfil_desempenho(novo_perfil);
+                                }
                             }
-                            self.config_ui.status_msg = "Economia Extrema DESATIVADA (Tela 10m).".to_string();
+                            PerfilDesempenho::Ultrarrapido => {
+                                self.estado_bib.refresh_cada_n = 6;
+                                if !modo_simulacao {
+                                    aplicar_perfil_desempenho(novo_perfil);
+                                }
+                            }
                         }
+                        self.config_ui.status_msg = novo_perfil.descricao().to_string();
                         if !modo_simulacao {
                             self.estado_bib.salvar_atomico();
                         }
@@ -1052,6 +1065,7 @@ impl EstadoShellFb {
                         self.largura,
                         self.altura,
                         capa_atual,
+                        self.estado_bib.perfil_desempenho,
                     );
                     self.resetar_estado_entrada_pos_resume();
                     self.modo_config_aberto = false;
@@ -1093,7 +1107,7 @@ impl EstadoShellFb {
                     }
                 }
                 if !modo_simulacao {
-                    abrir_livro_koreader(&caminho);
+                    abrir_livro_koreader(&caminho, self.estado_bib.perfil_desempenho);
                     // Garante flush imediato no FAT32 (/mnt/us) para nunca perder a última página salva
                     let _ = Command::new("sync")
                         .stdin(Stdio::null())
@@ -1273,7 +1287,7 @@ fn ler_bateria_pct() -> u32 {
         .unwrap_or(100)
 }
 
-fn ler_brilho_atual() -> (i32, i32) {
+pub fn ler_brilho_atual() -> (i32, i32) {
     let cur = fs::read_to_string(CAMINHO_BACKLIGHT)
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
@@ -1285,7 +1299,7 @@ fn ler_brilho_atual() -> (i32, i32) {
     (cur, max.max(1))
 }
 
-fn definir_brilho_absoluto(valor: i32) {
+pub fn definir_brilho_absoluto(valor: i32) {
     let (_, max) = ler_brilho_atual();
     let novo = valor.clamp(0, max);
     if let Ok(mut f) = OpenOptions::new()
@@ -1340,23 +1354,94 @@ pub fn garantir_touch_destravado() {
     let _ = fs::write("/proc/touch", b"unlock\n");
 }
 
-/// Suspensão profunda nativa validada no silício do Kindle Paperwhite 4 (`rex`):
-/// 1. Apaga luz de fundo e exibe protetor de tela (Display Cover 3x ou cartão Aero);
-/// 2. Trava/desliga o controlador capacitivo `goodix-ts` via `/proc/touch = lock`;
-/// 3. Entra em `PM_SUSPEND_MEM` (`/sys/power/state = mem`) e mantém dormindo enquanto
-///    a capa magnética (`rex_hall`) permanecer fechada;
-/// 4. Ao acordar (capa aberta ou botão Power), envia `/proc/touch = unlock` que religa
-///    fisicamente o `goodix-ts` (`GTP power on` + `Guitar reset` + `Esd started`),
-///    aguarda 360 ms para estabilização I2C e restaura o brilho.
+/// Aplica no kernel Linux o perfil de desempenho escolhido pelo usuário em Configurações:
+/// - `UltraEconomico`: `powersave` 396 MHz fixo (menor Vcore) + Wi-Fi 10 dBm / power-save;
+/// - `Balanceado`: `ondemand` calibrado (396 <-> 996 MHz, `up_threshold=55`, `40 ms`) + Wi-Fi 12 dBm;
+/// - `Ultrarrapido`: `performance` 996 MHz fixo (máxima capacidade de processamento).
+pub fn aplicar_perfil_desempenho(perfil: PerfilDesempenho) {
+    match perfil {
+        PerfilDesempenho::UltraEconomico => {
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", b"powersave\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", b"396000\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", b"396000\n");
+            if ler_wifi_ativo() {
+                let _ = Command::new("/usr/sbin/iwconfig")
+                    .args(["wlan0", "power", "on"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("/usr/sbin/iwconfig")
+                    .args(["wlan0", "txpower", "10"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        PerfilDesempenho::Balanceado => {
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", b"ondemand\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", b"396000\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", b"996000\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpufreq/ondemand/up_threshold", b"55\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_rate", b"40000\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpufreq/ondemand/sampling_down_factor", b"1\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpufreq/ondemand/ignore_nice_load", b"1\n");
+            if ler_wifi_ativo() {
+                let _ = Command::new("/usr/sbin/iwconfig")
+                    .args(["wlan0", "power", "on"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                let _ = Command::new("/usr/sbin/iwconfig")
+                    .args(["wlan0", "txpower", "12"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        PerfilDesempenho::Ultrarrapido => {
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", b"performance\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", b"996000\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", b"996000\n");
+        }
+    }
+}
+
+/// Compatibilidade: aplica o perfil padrão Balanceado.
+pub fn aplicar_perfil_energia_rust_os() {
+    aplicar_perfil_desempenho(PerfilDesempenho::Balanceado);
+}
+
+/// Perfil usado durante a leitura no KOReader conforme o perfil escolhido pelo usuário.
+pub fn aplicar_perfil_energia_leitura(perfil: PerfilDesempenho) {
+    match perfil {
+        PerfilDesempenho::UltraEconomico => {
+            // Permite abrir PDFs com ondemand conservador, mantendo economia máxima
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", b"ondemand\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_min_freq", b"396000\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq", b"996000\n");
+            let _ = fs::write("/sys/devices/system/cpu/cpufreq/ondemand/up_threshold", b"85\n");
+        }
+        PerfilDesempenho::Balanceado => aplicar_perfil_desempenho(PerfilDesempenho::Balanceado),
+        PerfilDesempenho::Ultrarrapido => aplicar_perfil_desempenho(PerfilDesempenho::Ultrarrapido),
+    }
+}
+
 fn entrar_repouso_nativo_pw4(
     fb: &mut DispositivoEpdcFb,
     tela_repouso: &mut [u8],
     w: usize,
     h: usize,
     capa_kcov: Option<&[u8]>,
+    perfil_usuario: PerfilDesempenho,
 ) {
     let (brilho_ant, _) = ler_brilho_atual();
     definir_brilho_absoluto(0);
+    // Antes de dormir, baixa sempre para 396 MHz para consumo mínimo na entrada em PM_SUSPEND_MEM
+    let _ = fs::write("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", b"powersave\n");
 
     desenhar_tela_repouso_no_buffer(fb, tela_repouso, w, h, capa_kcov);
 
@@ -1373,14 +1458,16 @@ fn entrar_repouso_nativo_pw4(
             Err(_) => false,
         };
         if !dormiu {
+            // Enquanto a capa estiver fechada, NUNCA religa a tela sozinho por EBUSY!
+            if capa_magnetica_fechada() {
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                continue;
+            }
             tentativas_ebusy += 1;
-            if tentativas_ebusy >= 20 {
+            if tentativas_ebusy >= 15 {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if !capa_magnetica_fechada() && tentativas_ebusy >= 4 {
-                break;
-            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
             continue;
         }
         // Saiu de PM_SUSPEND_MEM: se a capa magnética continuar fechada, volta a dormir imediatamente
@@ -1393,10 +1480,11 @@ fn entrar_repouso_nativo_pw4(
     }
 
     // PASSO CRÍTICO NO KINDLE PW4:
-    // Força `lock` -> `unlock` em `/proc/touch` para garantir que o driver `gtp` execute
-    // `GTP power on` + `Guitar reset` + `GTP wakeup sleep` + `Esd started` (~293 ms no dmesg).
+    // Envia `unlock` em `/proc/touch` para disparar `GTP power on` + `Guitar reset` + `Esd started`
     let _ = fs::write("/proc/touch", b"unlock\n");
-    std::thread::sleep(std::time::Duration::from_millis(380));
+    std::thread::sleep(std::time::Duration::from_millis(340));
+    // Restaura exatamente o perfil escolhido pelo usuário (Ultra Econômico / Balanceado / Ultrarrápido)
+    aplicar_perfil_desempenho(perfil_usuario);
 
     if brilho_ant > 0 {
         definir_brilho_absoluto(brilho_ant);
@@ -1586,9 +1674,10 @@ fn ler_hora_atual_hhmm() -> String {
     "--:--".to_string()
 }
 
-fn abrir_livro_koreader(caminho: &Path) {
+fn abrir_livro_koreader(caminho: &Path, perfil: PerfilDesempenho) {
     let ko_dir = Path::new("/mnt/us/koreader");
     if ko_dir.join("reader.lua").exists() {
+        aplicar_perfil_energia_leitura(perfil);
         // Evita o pop-up "O script de inicializacao do KOReader foi atualizado":
         // sincroniza /var/tmp/koreader.sh com o script atual e remove update_once.marker.
         let _ = fs::remove_file(ko_dir.join("update_once.marker"));
@@ -1602,6 +1691,8 @@ fn abrir_livro_koreader(caminho: &Path) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        // Ao retornar à interface Rust OS, restaura o perfil escolhido pelo usuário
+        aplicar_perfil_desempenho(perfil);
     }
 }
 
@@ -1624,12 +1715,23 @@ mod tests {
         assert!(matches!(shell.decodificar_toque(800, 1400), AcaoShell::AbrirGerenciadorWifi));
         assert!(matches!(shell.decodificar_toque(980, 1400), AcaoShell::AbrirConfiguracoes));
 
-        // Abre Config e alterna Modo Escuro
+        // Abre Config e alterna Modo Escuro (esquerda) e Perfil de Desempenho (direita)
         shell.executar_acao(&mut fb, AcaoShell::AbrirConfiguracoes, true).unwrap();
         assert!(shell.modo_config_aberto);
         let acao = shell.decodificar_toque(200, 180);
         shell.executar_acao(&mut fb, acao, true).unwrap();
         assert!(shell.config_ui.modo_escuro);
+
+        assert_eq!(shell.estado_bib.perfil_desempenho, PerfilDesempenho::Balanceado);
+        let acao_p1 = shell.decodificar_toque(800, 180);
+        shell.executar_acao(&mut fb, acao_p1, true).unwrap();
+        assert_eq!(shell.estado_bib.perfil_desempenho, PerfilDesempenho::Ultrarrapido);
+        let acao_p2 = shell.decodificar_toque(800, 180);
+        shell.executar_acao(&mut fb, acao_p2, true).unwrap();
+        assert_eq!(shell.estado_bib.perfil_desempenho, PerfilDesempenho::UltraEconomico);
+        let acao_p3 = shell.decodificar_toque(800, 180);
+        shell.executar_acao(&mut fb, acao_p3, true).unwrap();
+        assert_eq!(shell.estado_bib.perfil_desempenho, PerfilDesempenho::Balanceado);
 
         let _ = fs::remove_dir_all(&tmp);
     }

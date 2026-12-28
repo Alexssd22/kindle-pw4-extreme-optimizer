@@ -65,6 +65,61 @@ pub enum ModoVisualizacao {
     ListaCompacta,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerfilDesempenho {
+    UltraEconomico,
+    Balanceado,
+    Ultrarrapido,
+}
+
+impl Default for PerfilDesempenho {
+    fn default() -> Self {
+        Self::Balanceado
+    }
+}
+
+impl PerfilDesempenho {
+    pub fn proximo(self) -> Self {
+        match self {
+            Self::Balanceado => Self::Ultrarrapido,
+            Self::Ultrarrapido => Self::UltraEconomico,
+            Self::UltraEconomico => Self::Balanceado,
+        }
+    }
+
+    pub fn rotulo(self) -> &'static str {
+        match self {
+            Self::UltraEconomico => "Ultra Economico",
+            Self::Balanceado => "Balanceado",
+            Self::Ultrarrapido => "Ultrarrapido",
+        }
+    }
+
+    pub fn descricao(self) -> &'static str {
+        match self {
+            Self::UltraEconomico => "Ultra Economico: 396 MHz fixo, Auto-Dim 60s, Tela 5m.",
+            Self::Balanceado => "Balanceado: 396-996 MHz ondemand, Auto-Dim 2m, Tela 10m.",
+            Self::Ultrarrapido => "Ultrarrapido: 996 MHz maximo, resposta imediata.",
+        }
+    }
+
+    pub fn auto_dim_segundos(self) -> u64 {
+        match self {
+            Self::UltraEconomico => 60,
+            Self::Balanceado => 120,
+            Self::Ultrarrapido => 300,
+        }
+    }
+
+    pub fn poll_timeout_ms(self) -> i32 {
+        match self {
+            Self::UltraEconomico => 3000,
+            Self::Balanceado => 1500,
+            Self::Ultrarrapido => 1000,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MetaLivroUsuario {
     pub ultimo_acesso_ts: u64,
@@ -82,6 +137,8 @@ pub struct EstadoBibliotecaPersistente {
     pub ordenacao: OrdenacaoBiblioteca,
     pub visualizacao: ModoVisualizacao,
     pub economia_extrema: bool,
+    #[serde(default)]
+    pub perfil_desempenho: PerfilDesempenho,
     pub refresh_cada_n: u32,
     pub livros: HashMap<String, MetaLivroUsuario>,
 }
@@ -93,6 +150,7 @@ impl Default for EstadoBibliotecaPersistente {
             ordenacao: OrdenacaoBiblioteca::Recentes,
             visualizacao: ModoVisualizacao::Grade3x3,
             economia_extrema: false,
+            perfil_desempenho: PerfilDesempenho::Balanceado,
             refresh_cada_n: 6,
             livros: HashMap::new(),
         }

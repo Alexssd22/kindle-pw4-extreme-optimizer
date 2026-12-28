@@ -97,14 +97,14 @@ impl EstadoConfigUi {
         w: usize,
         h: usize,
         timeout_min: u32,
-        economia_extrema: bool,
+        perfil_rotulo: &str,
         ordem_rotulo: &str,
         eh_grade: bool,
     ) {
         buf.fill(0xFF);
         match self.tela {
             TelaConfig::Menu => {
-                self.desenhar_menu(buf, w, h, timeout_min, economia_extrema, ordem_rotulo, eh_grade)
+                self.desenhar_menu(buf, w, h, timeout_min, perfil_rotulo, ordem_rotulo, eh_grade)
             }
             TelaConfig::SobreDispositivo => self.desenhar_sobre(buf, w, h),
             TelaConfig::DestaquesNotas => self.desenhar_notas(buf, w, h),
@@ -119,7 +119,7 @@ impl EstadoConfigUi {
         w: usize,
         h: usize,
         timeout_min: u32,
-        economia_extrema: bool,
+        perfil_rotulo: &str,
         ordem_rotulo: &str,
         eh_grade: bool,
     ) {
@@ -138,9 +138,9 @@ impl EstadoConfigUi {
 
         let itens = [
             (
-                "1. Modo Escuro | Economia Extrema".to_string(),
-                "Esq: Modo Escuro | Dir: Economia (Aviao+5m)".to_string(),
-                Some(self.modo_escuro || economia_extrema),
+                format!("1. Modo Escuro | Perfil: {perfil_rotulo}"),
+                "Esq: Modo Escuro | Dir: Ultra Eco / Balanceado / Rapido".to_string(),
+                Some(self.modo_escuro),
             ),
             (
                 format!(
