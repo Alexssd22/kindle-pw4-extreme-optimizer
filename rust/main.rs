@@ -8,8 +8,10 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(target_os = "linux")]
 static SINAL_ENCERRAMENTO: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
@@ -285,7 +287,7 @@ fn executar_cli() -> Result<(), String> {
                 #[cfg(target_os = "linux")]
                 {
                     use kindle_reader_fb::input_evdev::ColetorEvdevLinux;
-                    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+                    use std::time::{Duration, Instant};
 
                     instalar_tratadores_sinal();
                     // Aplica automaticamente o perfil salvo pelo usuário (Ultra Econômico / Balanceado / Ultrarrápido)
@@ -313,20 +315,28 @@ fn executar_cli() -> Result<(), String> {
                             shell.executar_acao(&mut fb, acao, false)?;
                         }
 
+                        // Pós-retorno do KOReader: descarta 100% do ring-buffer evdev acumulado
+                        // durante a leitura, eliminando reabertura fantasma em loop!
+                        if shell.voltou_do_koreader {
+                            shell.voltou_do_koreader = false;
+                            coletor = ColetorEvdevLinux::abrir_dispositivos_padrao();
+                            let _ = coletor.aguardar_e_drenar_rajada(150);
+                            shell.resetar_estado_entrada_pos_resume();
+                            ultima_atividade = Instant::now();
+                            continue;
+                        }
+
                         // Pós-resume de PM_SUSPEND_MEM: reabre evdev, drena eventos residuais
-                        // do botão Power de despertar e ativa debounce de 1.5s contra re-suspensão!
+                        // do botão Power de despertar e ativa janela monotônica de 2s contra re-suspensão!
                         if shell.acordou_de_repouso {
                             shell.acordou_de_repouso = false;
                             brilho_antes_dim = None;
                             kindle_reader_fb::shell_fb::garantir_touch_destravado();
                             coletor = ColetorEvdevLinux::abrir_dispositivos_padrao();
-                            let _ = coletor.aguardar_e_drenar_rajada(150);
+                            let _ = coletor.aguardar_e_drenar_rajada(200);
                             shell.resetar_estado_entrada_pos_resume();
-                            let agora_ms = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_millis() as u64)
-                                .unwrap_or(0);
-                            shell.ignorar_power_ate_ms = agora_ms.saturating_add(1500);
+                            shell.ignorar_power_ate =
+                                Some(Instant::now() + Duration::from_millis(2000));
                             ultima_atividade = Instant::now();
                             capa_estava_fechada = kindle_reader_fb::shell_fb::capa_magnetica_fechada();
                             continue;

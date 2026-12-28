@@ -62,6 +62,40 @@ pub fn desenhar_texto_limitado_y8(
     desenhar_texto_utf8_y8(buf, fb_w, fb_h, x, y, &ajustado, escala, cor);
 }
 
+/// Desenha texto centralizado com limite mínimo de escala (`escala_min`) para nunca ficar
+/// ilegível em tela 300 ppi (trunca limpo com `..` na `escala_min` se o texto for longo).
+#[allow(clippy::too_many_arguments)]
+pub fn desenhar_texto_centralizado_min_escala_y8(
+    buf: &mut [u8],
+    fb_w: usize,
+    fb_h: usize,
+    bx: usize,
+    by: usize,
+    bw: usize,
+    bh: usize,
+    texto: &str,
+    escala_preferida: usize,
+    escala_min: usize,
+    cor: u8,
+) {
+    if texto.is_empty() || bw < 8 || bh < 8 {
+        return;
+    }
+    let max_w = bw.saturating_sub(8);
+    let max_h = bh.saturating_sub(4);
+    let min_e = escala_min.clamp(1, 6);
+    let mut esc = escala_preferida.clamp(min_e, 6);
+    while esc > min_e && (largura_texto_px(texto, esc) > max_w || altura_texto_px(esc) > max_h) {
+        esc -= 1;
+    }
+    let ajustado = ajustar_texto_para_largura(texto, esc, max_w);
+    let tw = largura_texto_px(&ajustado, esc);
+    let th = altura_texto_px(esc);
+    let tx = bx + bw.saturating_sub(tw) / 2;
+    let ty = by + bh.saturating_sub(th) / 2;
+    desenhar_texto_utf8_y8(buf, fb_w, fb_h, tx, ty, &ajustado, esc, cor);
+}
+
 /// Desenha texto perfeitamente centralizado (horizontal e vertical) dentro da caixa `(bx, by, bw, bh)`.
 /// Reduz automaticamente a escala (até `1`) e aplica truncamento seguro se necessário, impedindo
 /// qualquer texto de vazar para fora do botão, tecla ou cartão.
@@ -78,21 +112,19 @@ pub fn desenhar_texto_centralizado_y8(
     escala_preferida: usize,
     cor: u8,
 ) {
-    if texto.is_empty() || bw < 8 || bh < 8 {
-        return;
-    }
-    let max_w = bw.saturating_sub(12);
-    let max_h = bh.saturating_sub(6);
-    let mut esc = escala_preferida.clamp(1, 6);
-    while esc > 1 && (largura_texto_px(texto, esc) > max_w || altura_texto_px(esc) > max_h) {
-        esc -= 1;
-    }
-    let ajustado = ajustar_texto_para_largura(texto, esc, max_w);
-    let tw = largura_texto_px(&ajustado, esc);
-    let th = altura_texto_px(esc);
-    let tx = bx + bw.saturating_sub(tw) / 2;
-    let ty = by + bh.saturating_sub(th) / 2;
-    desenhar_texto_utf8_y8(buf, fb_w, fb_h, tx, ty, &ajustado, esc, cor);
+    desenhar_texto_centralizado_min_escala_y8(
+        buf,
+        fb_w,
+        fb_h,
+        bx,
+        by,
+        bw,
+        bh,
+        texto,
+        escala_preferida,
+        1,
+        cor,
+    );
 }
 
 /// Matriz Bayer 4x4 (0..15) para suavizar degradês nos 16 tons físicos do E-Ink Carta sem banding.
@@ -325,21 +357,38 @@ pub fn desenhar_pilula_y8(
         desenhar_cartao_aero_y8(buf, fb_w, fb_h, x, y, rw, rh, raio, 0xFE, 0xE6, 0x33);
     }
     let cor_txt = if destaque { 0xFF } else { 0x00 };
-    let cor_sub = if destaque { 0xDD } else { 0x44 };
+    let cor_sub = if destaque { 0xDD } else { 0x33 };
     if linha2.is_empty() {
-        desenhar_texto_centralizado_y8(buf, fb_w, fb_h, x, y, rw, rh, linha1, 2, cor_txt);
+        let esc_pref = if rh >= 84 { 3 } else { 2 };
+        desenhar_texto_centralizado_min_escala_y8(
+            buf, fb_w, fb_h, x, y, rw, rh, linha1, esc_pref, 2, cor_txt,
+        );
     } else {
-        // Mantém escala 2 legível nas duas linhas sempre que houver altura >= 76 px
+        // Alta legibilidade 300 ppi: tenta escala 3 (36 px) na linha 1 e NUNCA baixa de escala 2 (24 px) na linha 2!
         let max_w = rw.saturating_sub(10);
-        let esc1 = if largura_texto_px(linha1, 2) <= max_w { 2 } else { 1 };
-        let esc2 = if rh >= 76 && largura_texto_px(linha2, 2) <= max_w { 2 } else { 1 };
+        let esc1 = if rh >= 96 && largura_texto_px(linha1, 3) <= max_w { 3 } else { 2 };
+        let esc2 = 2usize;
         let h1 = altura_texto_px(esc1);
         let h2 = altura_texto_px(esc2);
-        let gap = if rh >= 96 { 12usize } else { 8usize };
+        let gap = if rh >= 104 { 12usize } else { 8usize };
         let bloco_h = h1 + gap + h2;
         let y_ini = y + rh.saturating_sub(bloco_h) / 2;
-        desenhar_texto_centralizado_y8(buf, fb_w, fb_h, x, y_ini, rw, h1, linha1, esc1, cor_txt);
-        desenhar_texto_centralizado_y8(buf, fb_w, fb_h, x, y_ini + h1 + gap, rw, h2, linha2, esc2, cor_sub);
+        desenhar_texto_centralizado_min_escala_y8(
+            buf, fb_w, fb_h, x, y_ini, rw, h1, linha1, esc1, 2, cor_txt,
+        );
+        desenhar_texto_centralizado_min_escala_y8(
+            buf,
+            fb_w,
+            fb_h,
+            x,
+            y_ini + h1 + gap,
+            rw,
+            h2,
+            linha2,
+            esc2,
+            2,
+            cor_sub,
+        );
     }
 }
 

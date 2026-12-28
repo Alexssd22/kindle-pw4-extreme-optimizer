@@ -35,15 +35,15 @@ impl OrdenacaoBiblioteca {
         }
     }
 
-    /// Rótulo compacto (até 7 chars) para caber em escala 2 legível no botão pílula do rodapé.
+    /// Rótulo compacto (até 5 chars) para caber em escala 2 (24 px) legível no rodapé.
     pub fn rotulo(self) -> &'static str {
         match self {
-            Self::Recentes => "Recente",
-            Self::DataEnvio => "DataEnv",
+            Self::Recentes => "Rec.",
+            Self::DataEnvio => "Data",
             Self::Alfabetica => "A-Z",
-            Self::Formato => "Formato",
-            Self::NaoLidos => "NaoLido",
-            Self::Lidos => "Lidos",
+            Self::Formato => "Tipo",
+            Self::NaoLidos => "NLido",
+            Self::Lidos => "Lido",
         }
     }
 
@@ -362,12 +362,12 @@ pub fn filtrar_e_ordenar_livros(
     estado: &EstadoBibliotecaPersistente,
     busca: &str,
 ) -> Vec<usize> {
-    let q = busca.trim().to_ascii_lowercase();
+    let q = crate::busca_ui::normalizar_pt_br(busca.trim());
     let mut indices: Vec<usize> = todos
         .iter()
         .enumerate()
         .filter(|(_, l)| {
-            if !q.is_empty() && !l.arquivo.to_ascii_lowercase().contains(&q) {
+            if !q.is_empty() && !crate::busca_ui::normalizar_pt_br(&l.arquivo).contains(&q) {
                 return false;
             }
             let lido = estado.livros.get(&l.arquivo).map(|m| m.lido).unwrap_or(false);

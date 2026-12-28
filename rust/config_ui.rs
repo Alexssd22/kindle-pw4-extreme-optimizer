@@ -43,6 +43,7 @@ pub enum ResultadoConfig {
     CiclarOrdenacao,
     ReindexarBiblioteca,
     IniciarAlteracaoSenha,
+    SuspenderAgora,
     VoltarBiblioteca,
     VoltarAmazon,
 }
@@ -53,6 +54,7 @@ pub struct EstadoConfigUi {
     pub status_msg: String,
     pub notas: Vec<String>,
     pub pag_notas: usize,
+    pub pag_menu: usize,
 }
 
 impl Default for EstadoConfigUi {
@@ -66,9 +68,10 @@ impl EstadoConfigUi {
         Self {
             tela: TelaConfig::Menu,
             modo_escuro: Path::new(FLAG_MODO_ESCURO).exists(),
-            status_msg: "Toque em uma opcao para configurar.".to_string(),
+            status_msg: "Cada opcao possui seu proprio cartao exclusivo.".to_string(),
             notas: Vec::new(),
             pag_notas: 0,
+            pag_menu: 0,
         }
     }
 
@@ -125,7 +128,8 @@ impl EstadoConfigUi {
     ) {
         desenhar_degrade_arredondado_y8(buf, w, h, 0, 0, w, h, 0, 0xF8, 0xE6);
         desenhar_cartao_aero_y8(buf, w, h, 18, 10, w - 36, 102, 22, 0x36, 0x10, 0x00);
-        desenhar_texto_limitado_y8(buf, w, h, 42, 24, w - 84, "CONFIGURACOES (RUST OS)", 3, 0xFF);
+        let cab_tit = format!("CONFIGURACOES ({}/2)", self.pag_menu + 1);
+        desenhar_texto_limitado_y8(buf, w, h, 42, 24, w - 84, &cab_tit, 3, 0xFF);
         desenhar_texto_limitado_y8(buf, w, h, 42, 68, w - 84, &self.status_msg, 2, 0xE0);
 
         let remoto_on = controle_remoto_ativo();
@@ -136,69 +140,105 @@ impl EstadoConfigUi {
         };
         let senha_ativa = Path::new(FLAG_SENHA_AMAZON).exists() || Path::new(ARQ_PIN_SHELL).exists();
 
-        let itens = [
+        // 13 abas/cartões exclusivos (1 função por cartão, zero mistura esquerda/direita)
+        // Página 1 (itens 0..7) | Página 2 (itens 7..13)
+        let todos: Vec<(String, String, Option<bool>)> = vec![
             (
-                format!("1. Modo Escuro | Perfil: {perfil_rotulo}"),
-                "Esq: Modo Escuro | Dir: Ultra Eco / Balanceado / Rapido".to_string(),
+                "1. Modo Escuro".to_string(),
+                "Inverte o tema da tela para leitura noturna".to_string(),
                 Some(self.modo_escuro),
             ),
             (
+                format!("2. Perfil: {perfil_rotulo}"),
+                "Alterna: Ultra Economico / Balanceado / Ultrarrapido".to_string(),
+                None,
+            ),
+            (
                 format!(
-                    "2. Visao: {} | Ordem: {}",
-                    if eh_grade { "Grade 3x3" } else { "Lista" },
-                    ordem_rotulo
+                    "3. Visualizacao: {}",
+                    if eh_grade { "Grade 3x3 (Capas)" } else { "Lista (Sem Icones)" }
                 ),
-                "Esq: Grade/Lista | Dir: Mudar Ordenacao".to_string(),
+                "Alterna entre Grade 3x3 com capas e Lista limpa".to_string(),
                 None,
             ),
             (
-                format!("3. Tela: {}m | Atualizar Biblioteca", timeout_min),
-                "Esq: 5/10/15/30/60m | Dir: Reindexar livros".to_string(),
+                format!("4. Ordenacao: {ordem_rotulo}"),
+                "Recentes, Data de envio, A-Z, Formato, Nao lidos, Lidos".to_string(),
                 None,
             ),
             (
-                format!("4. Controle Remoto ({})", ip),
-                "Liga/desliga KRPC (mantenha OFF fora de uso)".to_string(),
+                format!("5. Tempo de Tela: {timeout_min} min"),
+                "Cicla tempo antes do repouso (5/10/15/30/60 min)".to_string(),
+                None,
+            ),
+            (
+                format!("6. Controle Remoto ({ip})"),
+                "Liga/desliga servidor KRPC sob demanda".to_string(),
                 Some(remoto_on),
             ),
             (
-                format!("5. Senha: {} | Destaques", if senha_ativa { "ATIVA" } else { "INATIVA" }),
-                "Esq: Alterar Senha | Dir: Ler My Clippings".to_string(),
-                Some(senha_ativa),
-            ),
-            (
-                "6. Sobre | Suspender | Reiniciar".to_string(),
-                "Esq: Bateria/RAM | Meio: Suspender | Dir: Reiniciar".to_string(),
+                "7. Atualizar Biblioteca".to_string(),
+                "Reindexa todos os livros da pasta documents agora".to_string(),
                 None,
             ),
             (
-                "7. Voltar para Interface da Amazon".to_string(),
-                "Restaura a tela inicial padrao da Amazon".to_string(),
+                format!("8. Senha (PIN): {}", if senha_ativa { "ATIVA" } else { "INATIVA" }),
+                "Alterar ou configurar a senha de bloqueio".to_string(),
+                Some(senha_ativa),
+            ),
+            (
+                "9. Destaques e Notas (Clippings)".to_string(),
+                "Ler suas marcacoes salvas em My Clippings.txt".to_string(),
+                None,
+            ),
+            (
+                "10. Sobre o Dispositivo".to_string(),
+                "Saude da bateria Li-Po, RAM livre, disco e IP".to_string(),
+                None,
+            ),
+            (
+                "11. Suspender Tela (Repouso)".to_string(),
+                "Entra em repouso profundo economizando bateria".to_string(),
+                None,
+            ),
+            (
+                "12. Reiniciar Kindle".to_string(),
+                "Reinicia o aparelho com seguranca".to_string(),
+                None,
+            ),
+            (
+                "13. Voltar para Interface da Amazon".to_string(),
+                "Encerra Rust OS e restaura a interface padrao Amazon".to_string(),
                 None,
             ),
         ];
 
-        let y0 = 128;
-        let alt = 166;
-        for (i, (tit, sub, toggle)) in itens.iter().enumerate() {
-            let y = y0 + i * alt;
-            let card_h = alt - 18;
-            desenhar_cartao_aero_y8(buf, w, h, 24, y + 8, w - 48, card_h, 20, 0xFF, 0xEE, 0x44);
+        let por_pag = 7usize;
+        let ini = self.pag_menu * por_pag;
+        let fim = (ini + por_pag).min(todos.len());
+        let y0 = 128usize;
+        let alt = 164usize;
+        for (slot, (tit, sub, toggle)) in todos[ini..fim].iter().enumerate() {
+            let y = y0 + slot * alt;
+            let card_h = alt - 16;
+            desenhar_cartao_aero_y8(buf, w, h, 24, y + 6, w - 48, card_h, 20, 0xFF, 0xEE, 0x44);
             let max_txt_w = if toggle.is_some() {
                 w.saturating_sub(212)
             } else {
                 w.saturating_sub(92)
             };
-            desenhar_texto_limitado_y8(buf, w, h, 46, y + 38, max_txt_w, tit, 2, 0x00);
-            desenhar_texto_limitado_y8(buf, w, h, 46, y + 86, max_txt_w, sub, 2, 0x55);
+            desenhar_texto_limitado_y8(buf, w, h, 46, y + 28, max_txt_w, tit, 3, 0x00);
+            desenhar_texto_limitado_y8(buf, w, h, 46, y + 84, max_txt_w, sub, 2, 0x55);
             if let Some(ativo) = toggle {
-                // Centralizado verticalmente dentro do cartão (card_h = 148, toggle = 46 -> offset 51)
-                desenhar_toggle_aero_y8(buf, w, h, w - 154, y + 8 + (card_h - 46) / 2, *ativo);
+                desenhar_toggle_aero_y8(buf, w, h, w - 154, y + 6 + (card_h - 46) / 2, *ativo);
             }
         }
 
-        let y_rod = h.saturating_sub(132);
-        desenhar_pilula_y8(buf, w, h, 180, y_rod + 22, w - 360, 86, true, "< VOLTAR PARA BIBLIOTECA", "");
+        let y_rod = h.saturating_sub(140);
+        let bw = (w - 48) / 3;
+        desenhar_pilula_y8(buf, w, h, 24, y_rod + 20, bw - 12, 96, false, "< Pag 1", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw + 6, y_rod + 20, bw - 12, 96, false, "Pag 2 >", "");
+        desenhar_pilula_y8(buf, w, h, 24 + bw * 2 + 12, y_rod + 20, bw - 12, 96, true, "Voltar", "");
     }
 
     fn desenhar_notas(&self, buf: &mut [u8], w: usize, h: usize) {
@@ -330,37 +370,45 @@ impl EstadoConfigUi {
                 ResultadoConfig::Continuar
             }
             TelaConfig::Menu => {
-                let y_rod = (h.saturating_sub(132)) as i32;
+                let y_rod = (h.saturating_sub(140)) as i32;
                 if y >= y_rod {
-                    return ResultadoConfig::VoltarBiblioteca;
-                }
-                if y >= 128 && y < y_rod {
-                    let idx = ((y - 128) / 166) as usize;
-                    let metade = (w as i32) / 2;
-                    return match idx {
+                    let col = ((x.clamp(0, w as i32 - 1) * 3) / (w as i32).max(1)).clamp(0, 2);
+                    return match col {
                         0 => {
-                            if x < metade {
-                                self.alternar_modo_escuro(modo_simulacao);
-                                ResultadoConfig::AlternarModoEscuro
+                            if self.pag_menu != 0 {
+                                self.pag_menu = 0;
+                                ResultadoConfig::RedesenharDu
                             } else {
-                                ResultadoConfig::AlternarEconomiaExtrema
+                                ResultadoConfig::Continuar
                             }
                         }
                         1 => {
-                            if x < metade {
-                                ResultadoConfig::CiclarVisualizacao
+                            if self.pag_menu != 1 {
+                                self.pag_menu = 1;
+                                ResultadoConfig::RedesenharDu
                             } else {
-                                ResultadoConfig::CiclarOrdenacao
+                                ResultadoConfig::Continuar
                             }
                         }
-                        2 => {
-                            if x < metade {
-                                ResultadoConfig::CiclarTempoTela
-                            } else {
-                                ResultadoConfig::ReindexarBiblioteca
-                            }
+                        _ => ResultadoConfig::VoltarBiblioteca,
+                    };
+                }
+                if y >= 128 && y < y_rod {
+                    let slot = ((y - 128) / 164) as usize;
+                    if slot >= 7 {
+                        return ResultadoConfig::Continuar;
+                    }
+                    let idx_global = self.pag_menu * 7 + slot;
+                    return match idx_global {
+                        0 => {
+                            self.alternar_modo_escuro(modo_simulacao);
+                            ResultadoConfig::AlternarModoEscuro
                         }
-                        3 => {
+                        1 => ResultadoConfig::AlternarEconomiaExtrema,
+                        2 => ResultadoConfig::CiclarVisualizacao,
+                        3 => ResultadoConfig::CiclarOrdenacao,
+                        4 => ResultadoConfig::CiclarTempoTela,
+                        5 => {
                             if !modo_simulacao {
                                 alternar_controle_remoto();
                                 std::thread::sleep(std::time::Duration::from_millis(350));
@@ -370,38 +418,29 @@ impl EstadoConfigUi {
                             } else {
                                 "Controle a Distancia DESLIGADO (0% CPU).".to_string()
                             };
-                            // GC16 completo apaga qualquer banner eips emitido pelo daemon
                             ResultadoConfig::RedesenharGc16
                         }
-                        4 => {
-                            if x < metade {
-                                ResultadoConfig::IniciarAlteracaoSenha
-                            } else {
-                                self.notas = crate::biblioteca_ext::carregar_destaques_clippings(dir_livros);
-                                self.pag_notas = 0;
-                                self.tela = TelaConfig::DestaquesNotas;
-                                ResultadoConfig::RedesenharGc16
-                            }
+                        6 => ResultadoConfig::ReindexarBiblioteca,
+                        7 => ResultadoConfig::IniciarAlteracaoSenha,
+                        8 => {
+                            self.notas = crate::biblioteca_ext::carregar_destaques_clippings(dir_livros);
+                            self.pag_notas = 0;
+                            self.tela = TelaConfig::DestaquesNotas;
+                            ResultadoConfig::RedesenharGc16
                         }
-                        5 => {
-                            let terco = (w as i32) / 3;
-                            if x < terco {
-                                self.tela = TelaConfig::SobreDispositivo;
-                                ResultadoConfig::RedesenharGc16
-                            } else if x < terco * 2 {
-                                if !modo_simulacao {
-                                    let _ = Command::new("/usr/bin/lipc-set-prop")
-                                        .args(["com.lab126.powerd", "powerButton", "1"])
-                                        .status();
-                                }
-                                self.status_msg = "Suspendendo tela...".to_string();
-                                ResultadoConfig::RedesenharDu
-                            } else {
-                                self.tela = TelaConfig::ConfirmarReinicio;
-                                ResultadoConfig::RedesenharGc16
-                            }
+                        9 => {
+                            self.tela = TelaConfig::SobreDispositivo;
+                            ResultadoConfig::RedesenharGc16
                         }
-                        6 => ResultadoConfig::VoltarAmazon,
+                        10 => {
+                            self.status_msg = "Suspendendo tela...".to_string();
+                            ResultadoConfig::SuspenderAgora
+                        }
+                        11 => {
+                            self.tela = TelaConfig::ConfirmarReinicio;
+                            ResultadoConfig::RedesenharGc16
+                        }
+                        12 => ResultadoConfig::VoltarAmazon,
                         _ => ResultadoConfig::Continuar,
                     };
                 }
@@ -548,16 +587,29 @@ mod tests {
             status_msg: String::new(),
             notas: Vec::new(),
             pag_notas: 0,
+            pag_menu: 0,
         };
         let dir = Path::new(".");
+        // Cartão 1 (slot 0 -> y=180): Modo Escuro exclusivo
         assert_eq!(
-            cfg.processar_toque(200, 180, 1072, 1448, dir, true),
+            cfg.processar_toque(500, 180, 1072, 1448, dir, true),
             ResultadoConfig::AlternarModoEscuro
         );
         assert!(cfg.modo_escuro);
-        // Item 6 esquerda (idx=5 -> y=128+5*166+40 = 998): Sobre o Dispositivo
+        // Cartão 2 (slot 1 -> y=340): Perfil de Desempenho exclusivo
         assert_eq!(
-            cfg.processar_toque(120, 998, 1072, 1448, dir, true),
+            cfg.processar_toque(500, 340, 1072, 1448, dir, true),
+            ResultadoConfig::AlternarEconomiaExtrema
+        );
+        // Vai para Página 2 (botão do meio no rodapé)
+        assert_eq!(
+            cfg.processar_toque(500, 1380, 1072, 1448, dir, true),
+            ResultadoConfig::RedesenharDu
+        );
+        assert_eq!(cfg.pag_menu, 1);
+        // Cartão 10 (slot 2 na página 2 -> y=128+2*164+40 = 496): Sobre o Dispositivo
+        assert_eq!(
+            cfg.processar_toque(500, 496, 1072, 1448, dir, true),
             ResultadoConfig::RedesenharGc16
         );
         assert_eq!(cfg.tela, TelaConfig::SobreDispositivo);
