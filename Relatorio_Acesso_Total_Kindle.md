@@ -3,7 +3,22 @@
 > **Destinatário:** modelo de IA/agente de código (com terminal PowerShell, leitura/escrita de arquivos, rede e capacidade de pedir uma única ação física ao operador quando inevitável). Este documento ensina **exatamente** o que foi feito, em que ordem, com quais ferramentas, comandos, códigos, links e critérios de validação.  
 > **Aparelho-alvo deste relato:** Kindle Paperwhite 4, 10ª geração (`PQ94WIF`), 8 GB · serial `<SERIAL>` (anonimizado) · firmware `5.18.1.1.1 (476968 023)` · kernel Linux `4.1.15-lab126` · i.MX6 SoloLite ARMv7 Cortex-A9 1 núcleo · 512 MB RAM (`MemTotal: 502340 kB`) · eMMC `mmcblk1` 7.456 MiB.  
 > **Data da execução original:** dezembro/2026, em Windows 10 x64 + PowerShell 5.1 (ambiente local do operador; dados de máquina omitidos).  
-> **Resultado obtido:** root ativo via SpiderCat (`jb.sh v2.7.0`), Controle a Distância KRPC (próprio do plano) implantado e validado, backups B1+B2 selados por SHA-256, tuning de kernel/energia reversível aplicado, relatório A/B %, testes aprovados e daemon parado de forma limpa.
+> **Resultado obtido:** root ativo via SpiderCat (`jb.sh v2.7.0`), Controle a Distância KRPC (próprio do plano) implantado e validado, backups B1+B2 selados por SHA-256, tuning de kernel/energia reversível aplicado, relatório A/B %, testes aprovados e daemon parado de forma limpa.  
+> **Atualização (Parte II — Seções 20 a 26):** incorporadas, sem remoção de nenhum dado original, todas as descobertas reais pós-acesso no hardware Paperwhite 4 — exclusividade `stop lab126_gui + stop x`, suspensão `PM_SUSPEND_MEM` com `/proc/touch` (`goodix-ts`), proteção contra *ghost re-suspend* e loop `evdev` pós-KOReader, diagnóstico forense de bateria com 3 perfis `cpufreq`, arquitetura modular em 5 camadas e motor gráfico Aero E-Ink (`Q16`).
+
+---
+
+## Sumário Estruturado
+
+- **Parte I — Acesso Total, Jailbreak, Backups Forenses e Tuning Base (Seções 0 a 19):** contrato de execução, placeholders, gates G0–G10, USB, B1/B1b, SpiderCat, cross-compile ARMv7 musl, deploy fora de `noexec`, KRPC TCP/HMAC, dump B2 das 11 partições eMMC, baseline/tuning A/B, mapa de arquivos, armadilhas iniciais e critérios de aceitação.
+- **Parte II — Evolução Pós-Acesso Total: Kindle Rust OS, Kernel e Energia (Seções 20 a 26):**
+  - [Seção 20](#20-exclusividade-real-de-interface-stop-lab126_gui--stop-x-e-escape-seguro) — Exclusividade real de UI (`stop x`), boot seletivo, `flock` e `setsid` no KRPC.
+  - [Seção 21](#21-suspensao-profunda-pm_suspend_mem-driver-goodix-ts-proctouch-e-botao-power) — Suspensão profunda, `/proc/touch`, desduplicação `KEY_POWER` e PIN/reset.
+  - [Seção 22](#22-diagnostico-forense-de-bateria-e-3-perfis-selecionaveis-cpufreq--upstart--wi-fi) — Causas de dreno, parada Upstart, rádio Wi-Fi e perfis de desempenho.
+  - [Seção 23](#23-integracao-koreader-sem-corte-de-pagina-ultima-pagina-e-dreno-evdev-pos-leitura) — PDFs sem corte, persistência de página e correção do loop pós-KOReader.
+  - [Seção 24](#24-arquitetura-modular-em-5-camadas-motor-aero-e-ink-q16-e-evolucao-de-ux) — 5 camadas, motor `Q16`, benchmark `4,03 ms` / `2,75 MB`, Configurações em 2 páginas, Lista e Busca.
+  - [Seção 25](#25-armadilhas-adicionais-pos-acesso-complemento-a-secao-18) — Novas armadilhas reais encontradas e suas correções exatas.
+  - [Seção 26](#26-criterios-de-aceitacao-estendidos-complemento-a-secao-19) — Checklist complementar para validação completa do Kindle Rust OS.
 
 ---
 
@@ -504,4 +519,208 @@ python -c "import socket; s=socket.socket(); s.settimeout(3); print('porta19443_
 - [ ] Relatório A/B em `%` salvo nos dois destinos, sem dados sensíveis.
 - [ ] Automação periódica pausada; encerramento do PC (se ordenado) como último comando.
 
-*Fim do manual. Execute na ordem, pare em cada gate que falhar, registre as evidências e mantenha o aparelho acordado até o último teste.*
+---
+
+# Parte II — Evolução Pós-Acesso Total: Kindle Rust OS, Kernel, Energia e Arquitetura em 5 Camadas
+
+> **Escopo desta Parte II:** documenta todas as descobertas de engenharia de kernel, drivers, gerenciamento de energia e arquitetura de interface obtidas **após** o acesso root (Parte I), durante a construção e estabilização do **Kindle Rust OS** (interface nativa direta no `/dev/fb0` EPDC) no Kindle Paperwhite 4 (`PQ94WIF`, kernel `4.1.15-lab126`, firmware `5.18.1.1.1`). Nenhuma seção da Parte I foi apagada; os itens abaixo estendem o manual cirúrgico para reutilização segura por outro agente ou engenheiro.
+
+---
+
+## 20. Exclusividade real de interface (`stop lab126_gui` + `stop x`) e escape seguro
+
+### 20.1 Por que `stop lab126_gui` sozinho não basta no FW 5.18
+
+Ao encerrar apenas o framework Java/UI principal com `stop lab126_gui`, a pilha gráfica X11 da Amazon (`Xorg`, `awesome`, `blanket` e serviços auxiliares) permanece em memória, consumindo RAM, ciclos de CPU e interceptando eventos de entrada ou tentando redesenhar o framebuffer.
+
+Para exclusividade total e liberação máxima de memória:
+
+```sh
+# Entrar em modo exclusivo Kindle Rust OS (modo_ultra_rapido.sh)
+stop lab126_gui
+stop x
+# Verificação esperada: zero processos Xorg/awesome/blanket ativos
+# Resultado medido em hardware real: MemAvailable = 407.788 kB (~398,2 MiB livres = 81,2% de 512 MB RAM)
+```
+
+### 20.2 Rota de escape obrigatória para a interface original da Amazon
+
+A interface da Amazon deve permanecer preservada como fallback de segurança. Para restaurá-la sem conflito:
+
+```sh
+# Encerrar o shell Rust, restaurar X11 e só então subir o framework Java
+start x
+sleep 2
+start lab126_gui
+```
+
+- **Seletor de boot/reinício:** ao iniciar o aparelho, o usuário escolhe explicitamente entre **Interface Otimizada (Rust)** ou **Interface Amazon** — garantindo que as duas interfaces **nunca** rodem simultaneamente.
+- **Trava de instância única em kernel (`main.rs`):** o executável `kindle-reader-fb` adquire `flock(LOCK_EX | LOCK_NB)` em `/var/run/kindle-reader-fb.lock`. Tentativas concorrentes encerram imediatamente, impedindo corrupção de tela no `/dev/fb0`.
+- **Execução em segundo plano via KRPC (`ExecCommand`):** nunca iniciar scripts persistentes com `nohup ... &` puro pelo RPC (os descritores `stdout`/`stderr` permanecem presos ao pipe e causam `EXEC_TIMEOUT` de 30–40 s). Usar sempre:
+
+```sh
+setsid /var/local/kindle-controle/bin/modo_ultra_rapido.sh --direto </dev/null >/dev/null 2>&1 &
+```
+
+---
+
+## 21. Suspensão profunda (`PM_SUSPEND_MEM`), driver `goodix-ts` (`/proc/touch`) e botão Power
+
+### 21.1 Descoberta no `/var/log/messages`: por que `powerd` ignora o botão Power
+
+Com `lab126_gui` parado, o daemon `powerd` da Amazon perde o barramento `com.lab126.kaf` e registra:
+
+```text
+The name com.lab126.kaf was not provided
+Splash screen is on. Ignoring power button
+```
+
+Consequentemente, depender de `lipc-wait-event` ou do `powerd` nativo para dormir/acordar falha. A suspensão deve ser controlada diretamente pelo binário Rust via sysfs/procfs (`hardware_pw4.rs`).
+
+### 21.2 Protocolo obrigatório do controlador tátil `goodix-ts` (`gtp`)
+
+No PW4 (`4.1.15-lab126`), gravar `mem` em `/sys/power/state` sem preparar o controlador de toque faz o `goodix-ts` acordar **inerte** (teclado/toque totalmente travados após o retorno). A sequência validada em hardware real (confirmada via `dmesg`) é:
+
+1. **Antes de suspender:**
+   - Zerar o brilho da luz frontal: `echo 0 > /sys/class/backlight/max77696-bl/brightness`.
+   - Travar explicitamente o controlador de toque: `echo lock > /proc/touch`.
+   - Disparar suspensão profunda de RAM: `echo mem > /sys/power/state` (a chamada bloqueia até o wake físico por botão Power ou sensor Hall da capa magnética).
+2. **Imediatamente ao acordar:**
+   - Reativar o controlador de toque: `echo unlock > /proc/touch`.
+   - Log real observado no `dmesg` (~293 ms de retorno completo): `GTP power on → Guitar reset → GTP wakeup sleep → Esd started`.
+   - Restaurar o nível anterior de brilho no backlight e redesenhar a tela de bloqueio (PIN).
+
+### 21.3 Desduplicação de `KEY_POWER` e eliminação do *ghost re-suspend*
+
+Duas particularidades de hardware foram descobertas nos nós `/dev/input/`:
+
+- **Emissão duplicada:** tanto `event0` (`snvs-powerkey`) quanto `event1` (`bd71827-power`) reportam `KEY_POWER`.
+- **Soltura órfã ao acordar:** ao pressionar Power para acordar o Kindle, o kernel consome a borda de subida no wake e entrega ao userspace apenas o evento de soltura `(KEY_POWER, valor = 0)` sem um `valor = 1` correspondente. Sem filtro, o aplicativo interpreta esse `0` como novo pedido de suspensão e volta a dormir na hora (obrigando o usuário a apertar Power 2–3 vezes).
+
+**Correção implementada (`shell_fb.rs` + `hardware_pw4.rs`):**
+
+1. Rastrear explicitamente se houve `KEY_POWER` com `valor == 1` **após** o despertar; descartar qualquer `(KEY_POWER, valor == 0)` órfão.
+2. Aplicar guarda monotônica (`std::time::Instant`) de **`2 s`** após sair de `PM_SUSPEND_MEM` antes de aceitar nova transição para suspensão.
+3. **Timeout de segurança na tela de bloqueio (`bloqueio_ui.rs`):** se o usuário permanecer **`> 5 min`** na tela de PIN sem digitar, o dispositivo retorna automaticamente a `PM_SUSPEND_MEM`.
+4. **Gestão de senha e reset:** tela inicial suporta alteração de PIN (`senha atual → nova senha`) e formatação completa de recuperação (redefine temporariamente o PIN para `0000` e exige cadastro imediato de novo PIN pessoal).
+
+---
+
+## 22. Diagnóstico forense de bateria e 3 perfis selecionáveis (`cpufreq` + Upstart + Wi-Fi)
+
+### 22.1 Causas reais de dreno identificadas em campo
+
+Uma auditoria de energia em tempo real no PW4 rodando o shell Rust revelou três fontes ocultas de consumo:
+
+1. **CPU travada em `996 MHz` no boot:** o perfil padrão deixava `scaling_governor=performance` (frequência máxima 100% do tempo, mesmo parado lendo).
+2. **Respawn automático do Upstart ao conectar no Wi-Fi:** matar `phd`, `tmd` e serviços de telemetria/nuvem com `killall -9` fazia o **Upstart** relançá-los imediatamente, mantendo pacotes UDP periódicos (`sending_still_here` a cada ~27 s) e impedindo o repouso do rádio.
+3. **Rádio Wi-Fi em potência máxima:** `wlan0` operava com `Tx-Power=31 dBm` e `power save` desativado.
+
+### 22.2 Mitigações aplicadas e perfis persistentes
+
+- **Parada correta via Upstart (antes de qualquer `killall`):**
+
+```sh
+for svc in phd tmd ttsorchestrator todo stored acedropboxd kindle-optd; do
+  stop "$svc" 2>/dev/null || true
+done
+```
+
+- **Otimização de rádio Wi-Fi:** redução de potência de transmissão para `10–12 dBm` + `iwconfig wlan0 power on` quando conectado, e Modo Avião dedicado na barra/configurações.
+- **Auto-Dim dinâmico:** reduz o brilho automaticamente por inatividade antes de desligar a tela.
+- **3 Perfis de Desempenho selecionáveis nas Configurações (`PerfilDesempenho`):**
+
+| Perfil | Governor `cpufreq` | Frequência / Tuning | Auto-Dim | Tempo de Tela | Poll UI | Uso indicado |
+|---|---|---|---|---|---|---|
+| **Ultra Econômico** | `powersave` | `396 MHz` fixo | `60 s` | `5 min` | `3,0 s` | Máxima autonomia em leitura longa |
+| **Balanceado** *(padrão)* | `ondemand` | `396 ↔ 996 MHz`, `up_threshold=55`, `sampling_rate=40000`, `sampling_down_factor=1`, `ignore_nice_load=1` | `2 min` | `10 min` | `1,5 s` | Equilíbrio diário entre fluidez e bateria |
+| **Ultrarrápido** | `performance` | `996 MHz` fixo | `5 min` | Configurável | `1,0 s` | Navegação intensa, busca e PDFs pesados |
+
+---
+
+## 23. Integração KOReader sem corte de página, última página e dreno `evdev` pós-leitura
+
+### 23.1 Eliminação de corte em PDFs e persistência automática de leitura
+
+A configuração padrão do KOReader ativava recorte automático (`DKOPTREADER_CONFIG_TRIM_PAGE = 1`) e rolagem contínua (`kopt_page_scroll = 1`), cortando margens e linhas de documentos técnicos. Correções aplicadas:
+
+- **`/mnt/us/koreader/defaults.persistent.lua`:** define `DKOPTREADER_CONFIG_TRIM_PAGE = 0`, `DKOPTREADER_CONFIG_PAGE_SCROLL = 0`, `zoom_mode = "page"` e margens seguras como padrão global (e ajuste equivalente nos `.sdr/metadata.pdf.lua` existentes).
+- **`/mnt/us/koreader/settings.reader.lua`:** `save_document = "always"` garantindo gravação imediata do progresso ao fechar o livro.
+- **Limpeza de alerta recorrente de atualização:** remover `update_once.marker` e manter `/var/tmp/koreader.sh` sincronizado com o script de entrada.
+- **Retorno à última página e ordenação por envio (`biblioteca_ext.rs` / `indexador_rapido.rs`):** execução de `sync` ao retornar do leitor, leitura/gravação da chave `ultima_pagina` e filtro de ordenação por data de envio do arquivo (`DataEnv` via `mtime`).
+
+### 23.2 Correção do loop infinito de reabertura pós-KOReader
+
+**Sintoma real:** após abrir um documento (especialmente a partir do modo Lista ou da Busca) e sair do KOReader, o mesmo documento reabria sozinho em loop contínuo.
+
+**Causa raiz:** o descritor `/dev/input/event2` (touchscreen) permanecia aberto no `kindle-reader-fb` enquanto o KOReader assumia a tela. Os toques feitos dentro do KOReader (inclusive o toque em "Sair") acumulavam no *ring buffer* do kernel; ao retornar, o `kindle-reader-fb` lia imediatamente essas coordenadas antigas sobre a linha do livro e disparava nova abertura.
+
+**Solução definitiva (`shell_fb.rs` + `hardware_pw4.rs`):**
+- Ao retornar do processo filho KOReader, sinalizar `voltou_do_koreader = true`.
+- Fechar e reabrir integralmente `ColetorEvdevLinux`, descartando o *ring buffer* acumulado, e drenar quaisquer eventos residuais por `150 ms` antes de processar novos toques.
+
+---
+
+## 24. Arquitetura modular em 5 camadas, motor Aero E-Ink (`Q16`) e evolução de UX
+
+### 24.1 Organização do código-fonte (`ARQUITETURA.md`)
+
+O shell nativo foi refatorado de um módulo monolítico para **5 camadas desacopladas**, com `libc` isolado exclusivamente para alvos Linux no `Cargo.toml` (permitindo `cargo test` nativo no Windows sem atrito, `21/21` testes passando com `0` warnings):
+
+| Camada | Módulos Rust (`rust/`) | Responsabilidade |
+|---|---|---|
+| **1. Entrada e Ciclo de Vida** | `main.rs`, `supervisor.rs` | Bootstrap, trava `flock`, supervisão e encerramento limpo |
+| **2. Hardware PW4** | `hardware_pw4.rs`, `epdc_fb.rs` | `sysfs`, `cpufreq`, `/proc/touch`, `PM_SUSPEND_MEM`, `ioctl` MXCFB/EPDC |
+| **3. Motor Gráfico e Mídia** | `ui_moderna.rs`, `capas_kcov.rs`, `kindle_kernels.rs` | Motor Aero `Q16`, Bayer 4×4, cache `.kcov` Y4, inversão NEON 16B |
+| **4. Dados e Indexação** | `biblioteca_ext.rs`, `indexador_rapido.rs`, `documento.rs` | Varredura de documentos, ordenação (`DataEnv`, título, progresso), leitura de metadados `.sdr` |
+| **5. Telas e Orquestração UI** | `shell_fb.rs`, `config_ui.rs`, `busca_ui.rs`, `wifi_ui.rs`, `bloqueio_ui.rs` | Biblioteca (Grade 3×3 e Lista), Configurações, Pesquisa, Wi-Fi e Bloqueio PIN |
+
+### 24.2 Motor gráfico Aero E-Ink (`ui_moderna.rs`) e benchmarks reais
+
+Para oferecer visual moderno (cantos arredondados, cartões elevados com sombra projetada, realces vítreos, chaves `ON/OFF` de `112×46 px` e barras cápsula) sem degradar o Cortex-A9 de 1 núcleo:
+
+- **Zero ponto flutuante e zero divisão ARM por pixel:** aritmética de ponto fixo `Q16` (elimina chamadas `__aeabi_idiv`), dithering ordenado Bayer 4×4 gravado em blocos de 4 bytes, tabela de cantos arredondados `O(r)` na pilha e truncamento de texto sem alocação (`Cow<'a, str>`).
+- **Métricas aferidas no PW4 real:**
+  - Tempo de renderização de quadro: caiu de `25,48 ms` para **`4,03 ms`** (`ondemand`) / **`7,08 ms`** (`396 MHz`).
+  - Memória residente (`VmRSS`): **`2,75 MB`** em **1 única thread**.
+  - Tamanho do binário estático musl ARMv7 NEON (`kindle-reader-fb`): **`~692 KiB`**.
+
+### 24.3 Evolução de usabilidade e recursos na interface nativa
+
+- **Configurações em 2 páginas com 13 cartões exclusivos (`config_ui.rs`):** cada função ocupa seu próprio cartão dedicado (sem dividir esquerda/direita em cartões sobrecarregados), incluindo Modo Escuro, Perfil de Desempenho, Modo Avião, Tempo de Tela, Controle a Distância sob demanda, Alterar Senha, Formatação/Reset, Sobre/Diagnóstico e Voltar para Interface Amazon.
+- **Legibilidade em E-Ink 300 PPI:** fontes ampliadas para `scale 3` (`36 px`) nos rótulos do rodapé e modo Lista, e piso `scale 2` (`24 px`) nos subrótulos de Luz/Ordem/Wi-Fi e títulos em 2 linhas na grade 3×3.
+- **Visualização dupla da Biblioteca:** botão no cabeçalho alterna instantaneamente entre **Grade 3×3 com capas `.kcov`** e **Lista limpa sem ícones**.
+- **Pesquisa incremental (`busca_ui.rs`):** teclado QWERTY nativo com dobragem de acentos `pt-BR` que filtra o acervo automaticamente a partir de **`>= 3` letras**.
+- **Gerenciador Wi-Fi completo (`wifi_ui.rs`):** varredura de redes próximas, seleção de SSID e digitação de senha WPA/WPA2 direto na interface Rust.
+- **Biblioteca limpa:** scriptlets administrativos ficam ocultos da grade de livros; o Controle a Distância (KRPC) é ligado/desligado diretamente no painel de Configurações (permanecendo `0%` CPU quando desligado, ou mantido ativo se o operador assim solicitar).
+
+---
+
+## 25. Armadilhas adicionais pós-acesso (complemento à seção 18)
+
+| Armadilha | Sintoma real | Solução aplicada |
+|---|---|---|
+| `stop lab126_gui` sem `stop x` | `Xorg`, `awesome` e `blanket` continuam consumindo RAM e disputando tela | Executar sempre `stop lab126_gui` + `stop x` (e `start x; sleep 2; start lab126_gui` no escape) |
+| Depender de `powerd` com UI Amazon parada | `/var/log/messages` loga `Splash screen is on. Ignoring power button` | Controlar `PM_SUSPEND_MEM` direto pelo binário Rust |
+| Suspender sem travar/destravar `/proc/touch` | Touchscreen `goodix-ts` acorda 100% travado após `PM_SUSPEND_MEM` | Executar `echo lock > /proc/touch` antes de `mem` e `echo unlock > /proc/touch` imediatamente no retorno |
+| `KEY_POWER` duplicado (`event0`/`event1`) + soltura órfã `(KEY_POWER, 0)` | Ao apertar Power para acordar, o Kindle volta a suspender na mesma hora | Exigir `valor == 1` prévio na sessão acordada + guarda monotônica de `2 s` pós-wake |
+| `/dev/input/event2` aberto durante execução do KOReader | Loop infinito reabrindo o mesmo livro após sair do KOReader (Lista/Busca) | Marcar `voltou_do_koreader = true`, reabrir `ColetorEvdevLinux` e drenar eventos por `150 ms` |
+| Matar `phd`/`tmd` só com `killall -9` | Upstart relança os serviços ao conectar Wi-Fi (`sending_still_here` a cada 27 s) | Parar formalmente via `stop <servico>` no Upstart + baixar `Tx-Power` para `10–12 dBm` |
+| Lançar script em background com `nohup ... &` via KRPC `ExecCommand` | Comando estoura `EXEC_TIMEOUT` (30–40 s) por manter `stdout`/`stderr` abertos | Usar `setsid <script> </dev/null >/dev/null 2>&1 &` |
+| `pidof sh` dentro de um script `sh -c` | Mata o próprio shell da execução remota | Ignorar `ME=$$` e validar prefixo exato em `/proc/<pid>/cmdline` |
+| `lipc-wait-event` com eventos separados por espaço | Sai com código `1` sem aguardar eventos | Usar vírgula (`ev1,ev2`) se necessário, ou eliminar dependência via suspensão direta em kernel |
+| Padrão `TRIM_PAGE = 1` e `update_once.marker` no KOReader | PDFs com texto cortado nas bordas e pop-up recorrente de script atualizado | Fixar `defaults.persistent.lua` (`TRIM_PAGE = 0`, `zoom_mode = "page"`), `save_document = "always"` e sincronizar `/var/tmp/koreader.sh` |
+
+---
+
+## 26. Critérios de aceitação estendidos (complemento à seção 19)
+
+- [ ] Modo exclusivo confirmado no PW4: `AMAZON_X_PIDS=NENHUM` e `MemAvailable >= 380 MB` (~80% de RAM livre).
+- [ ] Trava `flock` ativa em `/var/run/kindle-reader-fb.lock` (segunda instância recusada sem corromper o `/dev/fb0`).
+- [ ] Ciclo completo de suspensão (`Power` e capa magnética) validado: `lock` → `PM_SUSPEND_MEM` → `unlock` (`/proc/touch`), retornando à tela de PIN sem travamento tátil nem *ghost re-suspend*.
+- [ ] Retorno do KOReader (a partir da Grade 3×3, Lista e Busca) sem reabertura em loop, sem corte de páginas e restaurando a última página lida.
+- [ ] 3 perfis de desempenho (`Ultra Econômico`, `Balanceado`, `Ultrarrápido`) alternando `scaling_governor`, Auto-Dim e timeout corretamente, com serviços Upstart de nuvem parados.
+- [ ] Configurações em 2 páginas (13 cartões exclusivos), pesquisa `>= 3` letras com acentos `pt-BR`, Wi-Fi interativo e rota de escape funcional para a interface Amazon.
+- [ ] Compilação ARMv7 NEON musl estática com `0` warnings, `cargo test` (`21/21` OK) e auditoria de privacidade com `0` ocorrências de dados pessoais/sensíveis.
+
+*Fim do manual (Partes I e II). Execute na ordem, pare em cada gate que falhar, registre as evidências e preserve sempre a rota de reversão e os backups selados por SHA-256.*
